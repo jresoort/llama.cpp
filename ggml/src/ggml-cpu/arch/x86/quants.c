@@ -286,6 +286,13 @@ static inline __m128i bytes_from_bits_16(const uint8_t * x) {
     return _mm_cmpeq_epi8(bytes, _mm_set1_epi64x(-1));
 }
 
+// horizontally add 4 floats
+static inline float hsum_float_4(const __m128 x) {
+    __m128 res = _mm_add_ps(x, _mm_movehl_ps(x, x));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
+}
+
 // horizontally add 4x4 floats
 static inline float hsum_float_4x4(const __m128 a, const __m128 b, const __m128 c, const __m128 d) {
     __m128 res_0 =_mm_hadd_ps(a, b);
@@ -1488,6 +1495,32 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     sumf = hsum_float_8(accum);
+#elif defined(__SSSE3__)
+    __m128 acc_0 = _mm_setzero_ps();
+    __m128 acc_1 = _mm_setzero_ps();
+
+    for (; ib + 1 < nb; ib += 2) {
+        const __m128 d_0 = _mm_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib + 0].d) * GGML_CPU_FP16_TO_FP32(y[ib + 0].d));
+        const __m128 d_1 = _mm_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib + 1].d) * GGML_CPU_FP16_TO_FP32(y[ib + 1].d));
+
+        const __m128i qx_0_0 = _mm_loadu_si128((const __m128i *)x[ib + 0].qs);
+        const __m128i qx_0_1 = _mm_loadu_si128((const __m128i *)x[ib + 0].qs + 1);
+        const __m128i qx_1_0 = _mm_loadu_si128((const __m128i *)x[ib + 1].qs);
+        const __m128i qx_1_1 = _mm_loadu_si128((const __m128i *)x[ib + 1].qs + 1);
+        const __m128i qy_0_0 = _mm_loadu_si128((const __m128i *)y[ib + 0].qs);
+        const __m128i qy_0_1 = _mm_loadu_si128((const __m128i *)y[ib + 0].qs + 1);
+        const __m128i qy_1_0 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs);
+        const __m128i qy_1_1 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs + 1);
+
+        // int16 sums of both halves can overflow, so add them as int32
+        const __m128i p_0 = _mm_add_epi32(mul_sum_i8_pairs(qx_0_0, qy_0_0), mul_sum_i8_pairs(qx_0_1, qy_0_1));
+        const __m128i p_1 = _mm_add_epi32(mul_sum_i8_pairs(qx_1_0, qy_1_0), mul_sum_i8_pairs(qx_1_1, qy_1_1));
+
+        acc_0 = _mm_add_ps(_mm_mul_ps(d_0, _mm_cvtepi32_ps(p_0)), acc_0);
+        acc_1 = _mm_add_ps(_mm_mul_ps(d_1, _mm_cvtepi32_ps(p_1)), acc_1);
+    }
+
+    sumf = hsum_float_4(_mm_add_ps(acc_0, acc_1));
 #endif
     for (; ib < nb; ++ib) {
         int sumi = 0;
