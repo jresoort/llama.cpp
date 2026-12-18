@@ -102,6 +102,17 @@ For a description of the other options, see the [completion example](../completi
 
 ## Examples
 
+### CPU tensor parallelism across NUMA nodes
+
+On Linux with at least two NUMA nodes, set `GGML_CPU_NUMA_DEVICES=1` to expose each node as a device:
+
+```sh
+GGML_CPU_NUMA_DEVICES=1 ./build/bin/llama-bench --list-devices
+GGML_CPU_NUMA_DEVICES=1 ./build/bin/llama-bench -m model.gguf -sm tensor -dev NUMA0/NUMA1 -t 24
+```
+
+The thread count must divide evenly across the selected NUMA devices, and the per-device count must not exceed the CPU count of the smallest node. OpenMP is recommended for performance. Threads are pinned using the system NUMA topology, ignoring taskset and cgroup CPU restrictions; node-bound allocations cannot fall back to another node when memory is exhausted.
+
 ### Text generation with different models
 
 ```sh

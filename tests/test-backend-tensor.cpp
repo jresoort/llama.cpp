@@ -776,6 +776,52 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static ggml_backend_meta_split_state mirrored_split(const ggml_tensor *, void *) {
+    ggml_backend_meta_split_state state = {};
+    state.axis       = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    state.nr[0]      = 1;
+    state.n_segments = 1;
+    return state;
+}
+
+static bool test_meta_cpu_copy() {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu) {
+        return false;
+    }
+
+    ggml_backend_dev_t devs[] = { cpu, cpu };
+    ggml_backend_dev_t meta = ggml_backend_meta_device(devs, 2, mirrored_split, nullptr);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(meta);
+    if (ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*2;
+    params.no_alloc = true;
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    std::vector<ggml_tensor *> cpu_tensors, meta_tensors;
+    ggml_backend_buffer_ptr cpu_buf = alloc_tensors(ctx.get(), ggml_backend_dev_buffer_type(cpu), { 4 }, cpu_tensors);
+    ggml_backend_buffer_ptr meta_buf = alloc_tensors(ctx.get(), buft, { 4 }, meta_tensors);
+    if (!cpu_buf || !meta_buf) {
+        return false;
+    }
+
+    const float input[] = { 1, 2, 3, 4 };
+    float output[4] = {};
+    ggml_backend_tensor_set(cpu_tensors[0], input, 0, sizeof(input));
+    ggml_backend_tensor_copy(cpu_tensors[0], meta_tensors[0]);
+    ggml_backend_tensor_memset(cpu_tensors[0], 0, 0, sizeof(input));
+    ggml_backend_tensor_copy(meta_tensors[0], cpu_tensors[0]);
+    ggml_backend_tensor_get(cpu_tensors[0], output, 0, sizeof(output));
+    return memcmp(input, output, sizeof(input)) == 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -802,5 +848,8 @@ int main() {
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    const bool meta_ok = test_meta_cpu_copy();
+    printf("META CPU %s\n", meta_ok ? "PASSED" : "FAILED");
+
+    return n_ok == n_devs && mock_ok && meta_ok ? 0 : 1;
 }
