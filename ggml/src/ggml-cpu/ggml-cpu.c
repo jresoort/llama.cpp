@@ -43,6 +43,10 @@
 #include <omp.h>
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+#include <x86intrin.h>
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -520,6 +524,8 @@ struct ggml_threadpool {
     uint32_t     poll;        // Polling level (0 - no polling)
 
     enum ggml_status ec;
+
+    struct ggml_barrier_prof * prof; // NULL unless GGML_BARRIER_PROF is set
 };
 
 // Per-thread state
@@ -534,6 +540,8 @@ struct ggml_compute_state {
     int ith;
     int barrier_face;
     int barrier_sense;
+    int prof_n_bar;
+    int32_t prof_tag;
 };
 
 //
@@ -619,11 +627,288 @@ static void ggml_barrier_dissemination(struct ggml_threadpool * tp, int n_thread
     state->barrier_face = face ^ 1;
 }
 
-void ggml_barrier(struct ggml_threadpool * tp) {
-    int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
-    if (n_threads == 1) {
+//
+// barrier profiler, enabled with GGML_BARRIER_PROF=1
+// each thread records arrive and depart ticks per barrier, thread 0 also records the node index
+//
+
+#define GGML_BPROF_CAP      (1 << 15)
+#define GGML_BPROF_END      (1 << 30)
+#define GGML_BPROF_FUSED    (1 << 29)
+#define GGML_BPROF_IDX_MASK (GGML_BPROF_FUSED - 1)
+#define GGML_BPROF_FINAL    GGML_BPROF_IDX_MASK
+
+enum {
+    GGML_BPROF_KEY_UNARY = GGML_OP_COUNT,
+    GGML_BPROF_KEY_GLU   = GGML_BPROF_KEY_UNARY + GGML_UNARY_OP_COUNT,
+    GGML_BPROF_KEY_MM    = GGML_BPROF_KEY_GLU   + GGML_GLU_OP_COUNT,
+    GGML_BPROF_KEY_MMID  = GGML_BPROF_KEY_MM    + GGML_TYPE_COUNT,
+    GGML_BPROF_KEY_FUSED = GGML_BPROF_KEY_MMID  + GGML_TYPE_COUNT,
+    GGML_BPROF_KEY_AR    = GGML_BPROF_KEY_FUSED + GGML_OP_COUNT,
+    GGML_BPROF_KEY_FINAL,
+    GGML_BPROF_KEY_COUNT,
+};
+
+struct ggml_bprof_stat {
+    double  wall; // thread 0 ticks, from previous node end to this node end
+    double  thr;  // n_threads * wall
+    double  imb;  // thread ticks waiting for the last thread to arrive
+    double  lat;  // thread ticks from last arrival to depart
+    double  rel;  // ticks from last arrival to last depart
+    int64_t n_node;
+    int64_t n_bar;
+};
+
+struct ggml_barrier_prof {
+    uint64_t * arr; // [n_threads][GGML_BPROF_CAP]
+    uint64_t * dep; // [n_threads][GGML_BPROF_CAP]
+    int32_t  * tag; // [GGML_BPROF_CAP]
+    uint64_t   t_start;
+    uint64_t   ticks0;
+    uint64_t   ns0;
+    int64_t    n_graph;
+    int64_t    n_bar;
+    int64_t    n_node;
+    int64_t    n_dropped;
+    double     n_thr_bar; // sum of n_threads over barriers
+    double     wall;
+    double     thr;
+    int64_t    n_last[GGML_MAX_N_THREADS];
+    double     lead[GGML_MAX_N_THREADS]; // time the last thread arrived after the second last
+    double     wait[GGML_MAX_N_THREADS];
+    struct ggml_bprof_stat stat[GGML_BPROF_KEY_COUNT];
+};
+
+static uint64_t ggml_bprof_ns(void) {
+#if defined(_WIN32)
+    return (uint64_t) ggml_time_us() * 1000;
+#elif defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec*1000000000ull + (uint64_t) ts.tv_nsec;
+#endif
+}
+
+static inline uint64_t ggml_bprof_ticks(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return __rdtsc();
+#else
+    return ggml_bprof_ns();
+#endif
+}
+
+static struct ggml_barrier_prof * ggml_bprof_new(int n_threads) {
+    const char * env = getenv("GGML_BARRIER_PROF");
+    if (env == NULL || atoi(env) == 0) {
+        return NULL;
+    }
+    struct ggml_barrier_prof * p = calloc(1, sizeof(*p));
+    // rows are not cleared, so each thread touches its own row first and the pages land on its NUMA node
+    p->arr    = malloc(sizeof(uint64_t)*GGML_BPROF_CAP*(size_t) n_threads);
+    p->dep    = malloc(sizeof(uint64_t)*GGML_BPROF_CAP*(size_t) n_threads);
+    p->tag    = malloc(sizeof(int32_t)*GGML_BPROF_CAP);
+    p->ns0    = ggml_bprof_ns();
+    p->ticks0 = ggml_bprof_ticks();
+    return p;
+}
+
+static int ggml_bprof_key(const struct ggml_cgraph * cgraph, int32_t tag) {
+    const int idx = tag & GGML_BPROF_IDX_MASK;
+    if (idx == GGML_BPROF_FINAL || idx >= cgraph->n_nodes) {
+        return GGML_BPROF_KEY_FINAL;
+    }
+    const struct ggml_tensor * node = cgraph->nodes[idx];
+    if (tag & GGML_BPROF_FUSED) {
+        return GGML_BPROF_KEY_FUSED + node->op;
+    }
+    switch (node->op) {
+        case GGML_OP_UNARY:      return GGML_BPROF_KEY_UNARY + ggml_get_unary_op(node);
+        case GGML_OP_GLU:        return GGML_BPROF_KEY_GLU   + ggml_get_glu_op(node);
+        case GGML_OP_MUL_MAT:    return GGML_BPROF_KEY_MM    + node->src[0]->type;
+        case GGML_OP_MUL_MAT_ID: return GGML_BPROF_KEY_MMID  + node->src[0]->type;
+        case GGML_OP_CUSTOM:
+            // the meta backend all-reduce node has no name
+            if (node->name[0] == '\0') {
+                return GGML_BPROF_KEY_AR;
+            }
+            break;
+        default:
+            break;
+    }
+    return node->op;
+}
+
+static void ggml_bprof_key_name(int key, char * buf, size_t size) {
+    if (key < GGML_BPROF_KEY_UNARY) {
+        snprintf(buf, size, "%s", ggml_op_name((enum ggml_op) key));
+    } else if (key < GGML_BPROF_KEY_GLU) {
+        snprintf(buf, size, "UNARY:%s", ggml_unary_op_name((enum ggml_unary_op) (key - GGML_BPROF_KEY_UNARY)));
+    } else if (key < GGML_BPROF_KEY_MM) {
+        snprintf(buf, size, "GLU:%s", ggml_glu_op_name((enum ggml_glu_op) (key - GGML_BPROF_KEY_GLU)));
+    } else if (key < GGML_BPROF_KEY_MMID) {
+        snprintf(buf, size, "MUL_MAT:%s", ggml_type_name((enum ggml_type) (key - GGML_BPROF_KEY_MM)));
+    } else if (key < GGML_BPROF_KEY_FUSED) {
+        snprintf(buf, size, "MUL_MAT_ID:%s", ggml_type_name((enum ggml_type) (key - GGML_BPROF_KEY_MMID)));
+    } else if (key < GGML_BPROF_KEY_AR) {
+        snprintf(buf, size, "FUSED:%s+", ggml_op_name((enum ggml_op) (key - GGML_BPROF_KEY_FUSED)));
+    } else if (key == GGML_BPROF_KEY_AR) {
+        snprintf(buf, size, "ALLREDUCE");
+    } else {
+        snprintf(buf, size, "GRAPH_END");
+    }
+}
+
+// run on the main thread after each graph
+static void ggml_bprof_collect(struct ggml_threadpool * tp, const struct ggml_cgraph * cgraph) {
+    struct ggml_barrier_prof * p = tp->prof;
+    const int n = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    if (n <= 1) {
         return;
     }
+    int nb = tp->workers[0].prof_n_bar;
+    if (nb > GGML_BPROF_CAP) {
+        p->n_dropped += nb - GGML_BPROF_CAP;
+        nb = GGML_BPROF_CAP;
+    }
+    uint64_t t_prev = p->t_start;
+    for (int b = 0; b < nb; b++) {
+        uint64_t max_arr = 0;
+        uint64_t max_arr2 = 0; // second latest arrival
+        int last = 0;
+        for (int i = 0; i < n; i++) {
+            const uint64_t a = p->arr[(size_t) i*GGML_BPROF_CAP + b];
+            if (a > max_arr) {
+                max_arr2 = max_arr;
+                max_arr  = a;
+                last     = i;
+            } else if (a > max_arr2) {
+                max_arr2 = a;
+            }
+        }
+        double imb = 0.0;
+        double lat = 0.0;
+        uint64_t max_dep = max_arr;
+        for (int i = 0; i < n; i++) {
+            const uint64_t a = p->arr[(size_t) i*GGML_BPROF_CAP + b];
+            const uint64_t d = p->dep[(size_t) i*GGML_BPROF_CAP + b];
+            imb        += (double) (max_arr - a);
+            p->wait[i] += (double) (max_arr - a);
+            // other threads may not have written the depart of the last barrier yet, skip stale values
+            if (d >= max_arr) {
+                lat += (double) (d - max_arr);
+                max_dep = d > max_dep ? d : max_dep;
+            }
+        }
+        p->n_last[last]++;
+        p->lead[last] += (double) (max_arr - max_arr2);
+
+        const int32_t tag = p->tag[b];
+        struct ggml_bprof_stat * s = &p->stat[ggml_bprof_key(cgraph, tag)];
+        s->imb += imb;
+        s->lat += lat;
+        s->rel += (double) (max_dep - max_arr);
+        s->n_bar++;
+        if ((tag & GGML_BPROF_END) || (tag & GGML_BPROF_IDX_MASK) == GGML_BPROF_FINAL) {
+            const uint64_t t0 = p->dep[b];
+            s->wall += (double) (t0 - t_prev);
+            s->thr  += (double) n * (double) (t0 - t_prev);
+            t_prev = t0;
+            if (tag & GGML_BPROF_END) {
+                s->n_node++;
+                p->n_node++;
+            }
+        }
+    }
+    p->wall += (double) (t_prev - p->t_start);
+    p->thr  += (double) n * (double) (t_prev - p->t_start);
+    p->n_bar += nb;
+    p->n_thr_bar += (double) nb * n;
+    p->n_graph++;
+}
+
+static void ggml_bprof_report(struct ggml_threadpool * tp) {
+    struct ggml_barrier_prof * p = tp->prof;
+    if (p->n_graph == 0) {
+        return;
+    }
+    const uint64_t dt = ggml_bprof_ticks() - p->ticks0;
+    const double ns_per_tick = dt > 0 ? (double) (ggml_bprof_ns() - p->ns0) / (double) dt : 1.0;
+    const double ng = (double) p->n_graph;
+
+    int cpu = -1;
+    for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
+        if (tp->workers[0].cpumask[i]) {
+            cpu = i;
+            break;
+        }
+    }
+
+    double imb = 0.0;
+    double lat = 0.0;
+    double rel = 0.0;
+    for (int k = 0; k < GGML_BPROF_KEY_COUNT; k++) {
+        imb += p->stat[k].imb;
+        lat += p->stat[k].lat;
+        rel += p->stat[k].rel;
+    }
+
+    const size_t size = 1 << 16;
+    char * buf = malloc(size);
+    size_t len = 0;
+#define BPROF_PRINT(...) do { if (len < size) { len += snprintf(buf + len, size - len, __VA_ARGS__); } } while (0)
+
+    BPROF_PRINT("barrier-prof: pool %p, first cpu %d, threads %d, graphs %lld, nodes/graph %.1f, barriers/graph %.1f, wall/graph %.3f ms, dropped barriers %lld\n",
+        (void *) tp, cpu, tp->n_threads, (long long) p->n_graph, p->n_node/ng, p->n_bar/ng, p->wall*ns_per_tick/ng/1e6, (long long) p->n_dropped);
+    BPROF_PRINT("barrier-prof: thread time in barriers %.1f%% = imbalance %.1f%% + latency %.1f%%, per barrier: release %.0f ns, thread imbalance %.0f ns, thread latency %.0f ns\n",
+        100.0*(imb + lat)/p->thr, 100.0*imb/p->thr, 100.0*lat/p->thr, rel*ns_per_tick/(double) p->n_bar, imb*ns_per_tick/p->n_thr_bar, lat*ns_per_tick/p->n_thr_bar);
+    BPROF_PRINT("barrier-prof: %-24s %8s %8s %10s %6s %6s %6s %6s %8s\n", "op", "nodes/g", "bars/g", "wall ms/g", "wall%", "imb%", "lat%", "work%", "rel ns");
+
+    int keys[GGML_BPROF_KEY_COUNT];
+    int n_keys = 0;
+    for (int k = 0; k < GGML_BPROF_KEY_COUNT; k++) {
+        if (p->stat[k].n_bar > 0) {
+            keys[n_keys++] = k;
+        }
+    }
+    for (int i = 1; i < n_keys; i++) {
+        for (int j = i; j > 0 && p->stat[keys[j]].wall > p->stat[keys[j - 1]].wall; j--) {
+            const int t = keys[j]; keys[j] = keys[j - 1]; keys[j - 1] = t;
+        }
+    }
+    for (int i = 0; i < n_keys; i++) {
+        const struct ggml_bprof_stat * s = &p->stat[keys[i]];
+        char name[64];
+        ggml_bprof_key_name(keys[i], name, sizeof(name));
+        const double thr = s->thr > 0.0 ? s->thr : 1.0;
+        BPROF_PRINT("barrier-prof: %-24s %8.1f %8.1f %10.3f %6.1f %6.1f %6.1f %6.1f %8.0f\n",
+            name, s->n_node/ng, s->n_bar/ng, s->wall*ns_per_tick/ng/1e6, 100.0*s->wall/p->wall,
+            100.0*s->imb/thr, 100.0*s->lat/thr, 100.0*(s->thr - s->imb - s->lat)/thr, s->rel*ns_per_tick/(double) s->n_bar);
+    }
+
+    BPROF_PRINT("barrier-prof: thread: last arrivals/graph, straggler ms/graph (last arrival - second last), imbalance wait ms/graph\n");
+    for (int i = 0; i < tp->n_threads; i++) {
+        BPROF_PRINT("barrier-prof:   %3d: %8.1f %8.3f %8.3f\n", i, p->n_last[i]/ng, p->lead[i]*ns_per_tick/ng/1e6, p->wait[i]*ns_per_tick/ng/1e6);
+    }
+#undef BPROF_PRINT
+
+    fputs(buf, stderr);
+    fflush(stderr);
+    free(buf);
+}
+
+static void ggml_bprof_free(struct ggml_barrier_prof * p) {
+    if (p == NULL) {
+        return;
+    }
+    free(p->arr);
+    free(p->dep);
+    free(p->tag);
+    free(p);
+}
+
+static void ggml_barrier_impl(struct ggml_threadpool * tp, int n_threads) {
     if (tp->barrier_flags != NULL) {
         ggml_barrier_dissemination(tp, n_threads);
         return;
@@ -658,6 +943,31 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     atomic_thread_fence(memory_order_seq_cst);
     #endif
 #endif
+}
+
+void ggml_barrier(struct ggml_threadpool * tp) {
+    const int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    if (n_threads == 1) {
+        return;
+    }
+    struct ggml_barrier_prof * prof = tp->prof;
+    if (prof == NULL) {
+        ggml_barrier_impl(tp, n_threads);
+        return;
+    }
+    struct ggml_compute_state * state = &tp->workers[ggml_current_thread_index];
+    const int b = state->prof_n_bar++;
+    if (b >= GGML_BPROF_CAP) {
+        ggml_barrier_impl(tp, n_threads);
+        return;
+    }
+    const size_t i = (size_t) state->ith*GGML_BPROF_CAP + b;
+    prof->arr[i] = ggml_bprof_ticks();
+    if (state->ith == 0) {
+        prof->tag[b] = state->prof_tag;
+    }
+    ggml_barrier_impl(tp, n_threads);
+    prof->dep[i] = ggml_bprof_ticks();
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -3028,6 +3338,10 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_mutex_destroy(&threadpool->mutex);
     ggml_cond_destroy(&threadpool->cond);
 #endif // GGML_USE_OPENMP
+    if (threadpool->prof != NULL) {
+        ggml_bprof_report(threadpool);
+        ggml_bprof_free(threadpool->prof);
+    }
     if (threadpool->barrier_flags != NULL) {
         ggml_aligned_free(threadpool->barrier_flags, sizeof(*threadpool->barrier_flags)*(size_t) n_threads);
     }
@@ -3379,6 +3693,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
+    state->prof_n_bar = 0;
+    state->prof_tag   = GGML_BPROF_FINAL;
+    if (tp->prof != NULL && state->ith == 0) {
+        tp->prof->t_start = ggml_bprof_ticks();
+    }
+
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
@@ -3414,8 +3734,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        state->prof_tag = node_n;
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
+            state->prof_tag |= GGML_BPROF_FUSED;
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
@@ -3428,7 +3750,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
+            state->prof_tag |= GGML_BPROF_END;
             ggml_barrier(state->threadpool);
+            state->prof_tag = GGML_BPROF_FINAL;
         }
     }
 
@@ -3438,6 +3762,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    // the final barrier closes the last node, unless it already had its own barrier
+    if (state->prof_tag != GGML_BPROF_FINAL) {
+        state->prof_tag |= GGML_BPROF_END;
+    }
     ggml_barrier(state->threadpool);
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
@@ -3609,6 +3937,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
+        threadpool->prof             = NULL;
     }
 
     // Allocate and init workers state
@@ -3661,7 +3990,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp) {
-    return ggml_threadpool_new_impl(tpp, NULL, NULL);
+    struct ggml_threadpool * threadpool = ggml_threadpool_new_impl(tpp, NULL, NULL);
+    threadpool->prof = ggml_bprof_new(tpp->n_threads);
+    return threadpool;
 }
 
 struct ggml_threadpool * ggml_threadpool_new_numa(struct ggml_threadpool_params * tpp) {
@@ -3670,6 +4001,7 @@ struct ggml_threadpool * ggml_threadpool_new_numa(struct ggml_threadpool_params 
     // flags are reset by the first compute, as barrier_n_threads is 0
     threadpool->barrier_flags = ggml_aligned_malloc(sizeof(*threadpool->barrier_flags)*(size_t) tpp->n_threads);
 #endif
+    threadpool->prof = ggml_bprof_new(tpp->n_threads);
     return threadpool;
 }
 
@@ -3749,6 +4081,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
+
+    if (threadpool->prof != NULL) {
+        ggml_bprof_collect(threadpool, cgraph);
+    }
 
     enum ggml_status ret = threadpool->ec;
 
