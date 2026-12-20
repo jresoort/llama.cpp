@@ -47,6 +47,10 @@
 #include <x86intrin.h>
 #endif
 
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -3685,9 +3689,31 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+#if defined(__SSE2__)
+// GGML_CPU_FTZ=1: set FTZ + DAZ in compute threads, denormal floats become zero
+static bool ggml_cpu_ftz_enabled(void) {
+    static atomic_int mode = -1;
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0) {
+        const char * env = getenv("GGML_CPU_FTZ");
+        m = env != NULL && atoi(env) != 0;
+        atomic_store_explicit(&mode, m, memory_order_relaxed);
+    }
+    return m != 0;
+}
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
+
+#if defined(__SSE2__)
+    const bool         ftz  = ggml_cpu_ftz_enabled();
+    const unsigned int csr0 = ftz ? _mm_getcsr() : 0;
+    if (ftz) {
+        _mm_setcsr(csr0 | 0x8040);
+    }
+#endif
 
     ggml_current_thread_index = state->ith;
     const struct ggml_cgraph * cgraph = tp->cgraph;
@@ -3770,6 +3796,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
+
+#if defined(__SSE2__)
+    if (ftz) {
+        _mm_setcsr(csr0);
+    }
 #endif
 
     return 0;
