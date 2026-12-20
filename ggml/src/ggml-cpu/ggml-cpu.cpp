@@ -7,8 +7,11 @@
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -1092,6 +1095,20 @@ struct ggml_backend_cpu_comm_state {
     int             sense = 1;
 };
 
+// GGML_BARRIER_PROF: rank 0 records, per all-reduce node, when each rank arrived (thread 0 of each rank)
+struct ggml_backend_cpu_comm_prof_stat {
+    uint64_t n = 0;
+    double   skew_ns = 0;                                    // last arrival - first arrival
+    double   late_ns[GGML_BACKEND_META_MAX_DEVICES] = {};    // arrival - first arrival, per rank
+    uint64_t n_last [GGML_BACKEND_META_MAX_DEVICES] = {};
+    double   wait_ns = 0;                                    // rank 0: op start until all peers arrived
+    double   op_ns   = 0;                                    // rank 0: whole op
+};
+
+static uint64_t ggml_backend_cpu_comm_prof_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct ggml_backend_cpu_comm_context;
 
 struct ggml_backend_cpu_comm_op {
@@ -1108,6 +1125,10 @@ struct ggml_backend_cpu_comm_context {
     std::vector<ggml_backend_buffer_t>       inbox;  // [face*n_backends + dst], n_backends - 1 slots each, on the node of dst
     size_t                                   inbox_size = 0; // bytes of one slot
 
+    bool                                     prof = false;
+    std::atomic<uint64_t>                    prof_arr[2][GGML_BACKEND_META_MAX_DEVICES]; // [face][rank]
+    std::map<std::string, ggml_backend_cpu_comm_prof_stat> prof_stats;
+
     ggml_backend_cpu_comm_context(ggml_backend_t * backends_in, size_t n) :
         n_backends(n),
         backends(backends_in, backends_in + n),
@@ -1116,7 +1137,16 @@ struct ggml_backend_cpu_comm_context {
         for (size_t rank = 0; rank < n; rank++) {
             ops.push_back({ this, rank });
         }
+        const char * env = getenv("GGML_BARRIER_PROF");
+        prof = env != nullptr && atoi(env) != 0;
+        for (auto & face : prof_arr) {
+            for (auto & a : face) {
+                a.store(0, std::memory_order_relaxed);
+            }
+        }
     }
+
+    void prof_report() const;
 
     void free_inbox() {
         for (ggml_backend_buffer_t buf : inbox) {
@@ -1127,6 +1157,9 @@ struct ggml_backend_cpu_comm_context {
     }
 
     ~ggml_backend_cpu_comm_context() {
+        if (prof) {
+            prof_report();
+        }
         free_inbox();
     }
 
@@ -1135,6 +1168,77 @@ struct ggml_backend_cpu_comm_context {
         return (float *) (base + (src < dst ? src : src - 1)*inbox_size);
     }
 };
+
+void ggml_backend_cpu_comm_context::prof_report() const {
+    if (prof_stats.empty()) {
+        return;
+    }
+    const int n = (int) n_backends;
+
+    // group nodes by name without the layer suffix, e.g. "ffn_out-12" -> "ffn_out"
+    std::map<std::string, ggml_backend_cpu_comm_prof_stat> groups;
+    std::vector<std::pair<std::string, const ggml_backend_cpu_comm_prof_stat *>> nodes;
+    ggml_backend_cpu_comm_prof_stat total;
+    for (const auto & it : prof_stats) {
+        std::string base = it.first;
+        const size_t pos = base.find_last_of('-');
+        if (pos != std::string::npos && pos + 1 < base.size() && std::all_of(base.begin() + pos + 1, base.end(), ::isdigit)) {
+            base.resize(pos);
+        }
+        for (ggml_backend_cpu_comm_prof_stat * g : { &groups[base], &total }) {
+            const ggml_backend_cpu_comm_prof_stat & s = it.second;
+            g->n       += s.n;
+            g->skew_ns += s.skew_ns;
+            g->wait_ns += s.wait_ns;
+            g->op_ns   += s.op_ns;
+            for (int r = 0; r < n; r++) {
+                g->late_ns[r] += s.late_ns[r];
+                g->n_last[r]  += s.n_last[r];
+            }
+        }
+        nodes.emplace_back(it.first, &it.second);
+    }
+    std::sort(nodes.begin(), nodes.end(), [](const auto & a, const auto & b) { return a.second->skew_ns > b.second->skew_ns; });
+
+    std::string out;
+    char buf[512];
+    auto row = [&](const std::string & name, const ggml_backend_cpu_comm_prof_stat & s, double n_div) {
+        int len = snprintf(buf, sizeof(buf), "allreduce-prof: %-24s %9.1f %9.2f %9.2f %9.2f  late ms/g:", name.c_str(), s.n/n_div, s.op_ns/n_div/1e6, s.wait_ns/n_div/1e6, s.skew_ns/n_div/1e6);
+        for (int r = 0; r < n; r++) {
+            len += snprintf(buf + len, sizeof(buf) - len, " %7.2f", s.late_ns[r]/n_div/1e6);
+        }
+        len += snprintf(buf + len, sizeof(buf) - len, "  last%%:");
+        for (int r = 0; r < n; r++) {
+            len += snprintf(buf + len, sizeof(buf) - len, " %3.0f", s.n > 0 ? 100.0*s.n_last[r]/s.n : 0.0);
+        }
+        out += buf;
+        out += "\n";
+    };
+
+    // every node runs once per graph, so the count of the most frequent node is the number of graphs
+    uint64_t n_graphs = 0;
+    for (const auto & it : prof_stats) {
+        n_graphs = std::max(n_graphs, it.second.n);
+    }
+    const double ng = (double) n_graphs;
+
+    snprintf(buf, sizeof(buf), "allreduce-prof: ranks %d, graphs %llu, all-reduces/graph %.1f; times are ms per graph, measured on thread 0 of each rank\n",
+            n, (unsigned long long) n_graphs, total.n/ng);
+    out += buf;
+    out += "allreduce-prof: op = rank 0 time in the op, wait = rank 0 wait for the peers, skew = last - first rank arrival, late = rank arrival - first arrival\n";
+    snprintf(buf, sizeof(buf), "allreduce-prof: %-24s %9s %9s %9s %9s\n", "node", "count/g", "op", "wait", "skew");
+    out += buf;
+    row("TOTAL", total, ng);
+    for (const auto & it : groups) {
+        row(it.first, it.second, ng);
+    }
+    out += "allreduce-prof: nodes with the largest skew:\n";
+    for (size_t i = 0; i < nodes.size() && i < 16; i++) {
+        row(nodes[i].first, *nodes[i].second, ng);
+    }
+    fputs(out.c_str(), stderr);
+    fflush(stderr);
+}
 
 static void * ggml_backend_cpu_comm_init(ggml_backend_t * backends, size_t n_backends) {
     for (size_t i = 0; i < n_backends; i++) {
@@ -1202,6 +1306,9 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
     const int face  = state.face;
     const int sense = state.sense;
 
+    const bool prof = ctx->prof && ith == 0;
+    const uint64_t t_arr = prof ? ggml_backend_cpu_comm_prof_ns() : 0;
+
     for (size_t peer = 0; peer < n; peer++) {
         if (peer == rank) {
             continue;
@@ -1212,6 +1319,9 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
         } else {
             memset(slot + start, 0, (stop - start)*sizeof(float));
         }
+    }
+    if (prof) {
+        ctx->prof_arr[face][rank].store(t_arr, std::memory_order_relaxed);
     }
     flag.nth.store(nth, std::memory_order_relaxed);
     flag.value[face].store(sense, std::memory_order_release);
@@ -1226,6 +1336,7 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
         }
         GGML_ASSERT(other.nth.load(std::memory_order_relaxed) == nth);
     }
+    const uint64_t t_all = prof ? ggml_backend_cpu_comm_prof_ns() : 0;
 
     // sum in the order of the devices, so all devices get the same result
     const float * srcs[GGML_BACKEND_META_MAX_DEVICES];
@@ -1243,6 +1354,32 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
             sum += srcs[k][i];
         }
         data[i] = sum;
+    }
+
+    // peer arrivals are visible: each peer stored its time before the flag that rank 0 acquired above
+    // a peer cannot store to this face again before rank 0 sets its flag in the next all-reduce
+    if (prof && rank == 0) {
+        const uint64_t t_end = ggml_backend_cpu_comm_prof_ns();
+        uint64_t t_min = UINT64_MAX;
+        uint64_t t_max = 0;
+        size_t   r_max = 0;
+        for (size_t r = 0; r < n; r++) {
+            const uint64_t t = ctx->prof_arr[face][r].load(std::memory_order_relaxed);
+            t_min = std::min(t_min, t);
+            if (t > t_max) {
+                t_max = t;
+                r_max = r;
+            }
+        }
+        ggml_backend_cpu_comm_prof_stat & st = ctx->prof_stats[dst->src[0]->name];
+        st.n++;
+        st.skew_ns += (double) (t_max - t_min);
+        for (size_t r = 0; r < n; r++) {
+            st.late_ns[r] += (double) (ctx->prof_arr[face][r].load(std::memory_order_relaxed) - t_min);
+        }
+        st.n_last[r_max]++;
+        st.wait_ns += (double) (t_all - t_arr);
+        st.op_ns   += (double) (t_end - t_arr);
     }
 
     state.sense = sense ^ face;
