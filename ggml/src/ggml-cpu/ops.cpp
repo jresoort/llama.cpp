@@ -11726,6 +11726,37 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
+// rows are walked in blocks of DSV4_HC_BLK floats, so the inner loops have no index division and can vectorize
+#define DSV4_HC_BLK 64
+
+template <typename T>
+static inline void dsv4_hc_load_row(float * dst, const char * src, size_t nb0, int64_t n) {
+    if (nb0 == sizeof(T)) {
+        const T * s = (const T *) src;
+        for (int64_t j = 0; j < n; ++j) {
+            dst[j] = type_conversion_table<T>::to_f32(s[j]);
+        }
+    } else {
+        for (int64_t j = 0; j < n; ++j) {
+            dst[j] = type_conversion_table<T>::to_f32(*(const T *) (src + j*nb0));
+        }
+    }
+}
+
+template <typename T>
+static inline void dsv4_hc_store_row(char * dst, size_t nb0, const float * src, int64_t n) {
+    if (nb0 == sizeof(T)) {
+        T * d = (T *) dst;
+        for (int64_t j = 0; j < n; ++j) {
+            d[j] = type_conversion_table<T>::from_f32(src[j]);
+        }
+    } else {
+        for (int64_t j = 0; j < n; ++j) {
+            *(T *) (dst + j*nb0) = type_conversion_table<T>::from_f32(src[j]);
+        }
+    }
+}
+
 template <typename T>
 static void ggml_compute_forward_dsv4_hc_pre_t(
         const ggml_compute_params * params,
@@ -11766,24 +11797,43 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0 = ir % n_embd;
-        const int64_t it = ir / n_embd;
+    float acc[DSV4_HC_BLK];
+    float tx [DSV4_HC_BLK];
+    float tw [DSV4_HC_BLK];
 
-        float sum = 0.0f;
-        for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
-            float wv;
-            if (gated) {
-                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
-                wv = 1.0f / (1.0f + expf(-gv));
-            } else {
-                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t it  = ir / n_embd;
+        const int64_t i0s = ir - it*n_embd;
+        const int64_t i0e = MIN(n_embd, i0s + (ir1 - ir));
+
+        for (int64_t b0 = i0s; b0 < i0e; b0 += DSV4_HC_BLK) {
+            const int64_t nb = MIN(DSV4_HC_BLK, i0e - b0);
+
+            for (int64_t j = 0; j < nb; ++j) {
+                acc[j] = 0.0f;
             }
-            sum += xv * wv;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                dsv4_hc_load_row<T>(tx, (const char *) x->data + b0*nbx0 + ih*nbx1 + it*nbx2, nbx0, nb);
+                if (gated) {
+                    dsv4_hc_load_row<T>(tw, (const char *) weights->data + b0*nbw0 + ih*nbw1 + it*nbw2, nbw0, nb);
+                    ggml_vec_sigmoid_f32(nb, tw, tw);
+                    for (int64_t j = 0; j < nb; ++j) {
+                        acc[j] += tx[j] * tw[j];
+                    }
+                } else {
+                    const float wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                    for (int64_t j = 0; j < nb; ++j) {
+                        acc[j] += tx[j] * wv;
+                    }
+                }
+            }
+            for (int64_t j = 0; j < nb; ++j) {
+                acc[j] *= scale;
+            }
+            dsv4_hc_store_row<T>((char *) dst->data + b0*nbd0 + it*nbd1, nbd0, acc, nb);
         }
 
-        *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        ir += i0e - i0s;
     }
 }
 
@@ -11862,26 +11912,43 @@ static void ggml_compute_forward_dsv4_hc_post_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0     = ir % n_embd;
-        const int64_t idst   = (ir / n_embd) % hc;
-        const int64_t it     = ir / (n_embd * hc);
+    float acc[DSV4_HC_BLK];
+    float tr [DSV4_HC_BLK];
 
-        const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t row  = ir / n_embd;
+        const int64_t i0s  = ir - row*n_embd;
+        const int64_t i0e  = MIN(n_embd, i0s + (ir1 - ir));
+        const int64_t idst = row % hc;
+        const int64_t it   = row / hc;
+
         const float pv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) post->data + idst*nbp0 + it*nbp1));
 
-        float sum = xv * pv;
-        if (comb) {
-            for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2));
-                const float cv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2));
-                sum += rv * cv;
+        for (int64_t b0 = i0s; b0 < i0e; b0 += DSV4_HC_BLK) {
+            const int64_t nb = MIN(DSV4_HC_BLK, i0e - b0);
+
+            dsv4_hc_load_row<T>(acc, (const char *) x->data + b0*nbx0 + it*nbx1, nbx0, nb);
+            for (int64_t j = 0; j < nb; ++j) {
+                acc[j] *= pv;
             }
-        } else {
-            sum += type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2));
+            if (comb) {
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float cv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2));
+                    dsv4_hc_load_row<T>(tr, (const char *) residual->data + b0*nbr0 + isrc*nbr1 + it*nbr2, nbr0, nb);
+                    for (int64_t j = 0; j < nb; ++j) {
+                        acc[j] += tr[j] * cv;
+                    }
+                }
+            } else {
+                dsv4_hc_load_row<T>(tr, (const char *) residual->data + b0*nbr0 + idst*nbr1 + it*nbr2, nbr0, nb);
+                for (int64_t j = 0; j < nb; ++j) {
+                    acc[j] += tr[j];
+                }
+            }
+            dsv4_hc_store_row<T>((char *) dst->data + b0*nbd0 + idst*nbd1 + it*nbd2, nbd0, acc, nb);
         }
 
-        *(T *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = type_conversion_table<T>::from_f32(sum);
+        ir += i0e - i0s;
     }
 }
 
