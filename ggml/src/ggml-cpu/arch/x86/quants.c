@@ -397,6 +397,53 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         _mm_storeu_si128((__m128i *)(y[i].qs + 16), ni4);
 #endif
     }
+#elif defined(__SSE4_1__)
+    const __m128 signBit = _mm_set1_ps(-0.0f);
+    for (int i = 0; i < nb; i++) {
+        __m128 v0 = _mm_loadu_ps(x +  0);
+        __m128 v1 = _mm_loadu_ps(x +  4);
+        __m128 v2 = _mm_loadu_ps(x +  8);
+        __m128 v3 = _mm_loadu_ps(x + 12);
+        __m128 v4 = _mm_loadu_ps(x + 16);
+        __m128 v5 = _mm_loadu_ps(x + 20);
+        __m128 v6 = _mm_loadu_ps(x + 24);
+        __m128 v7 = _mm_loadu_ps(x + 28);
+        x += 32;
+
+        __m128 maxAbs = _mm_max_ps(
+                _mm_max_ps(_mm_andnot_ps(signBit, v0), _mm_andnot_ps(signBit, v1)),
+                _mm_max_ps(_mm_andnot_ps(signBit, v2), _mm_andnot_ps(signBit, v3)));
+        maxAbs = _mm_max_ps(maxAbs, _mm_max_ps(
+                _mm_max_ps(_mm_andnot_ps(signBit, v4), _mm_andnot_ps(signBit, v5)),
+                _mm_max_ps(_mm_andnot_ps(signBit, v6), _mm_andnot_ps(signBit, v7))));
+        maxAbs = _mm_max_ps(maxAbs, _mm_movehl_ps(maxAbs, maxAbs));
+        maxAbs = _mm_max_ss(maxAbs, _mm_shuffle_ps(maxAbs, maxAbs, _MM_SHUFFLE(1, 1, 1, 1)));
+        const float maxScalar = _mm_cvtss_f32(maxAbs);
+
+        const float d = maxScalar / 127.f;
+        y[i].d = GGML_CPU_FP32_TO_FP16(d);
+        const float id = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+        const __m128 mul = _mm_set1_ps(id);
+
+        const __m128i i0 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v0, mul), _MM_ROUND_NEAREST));
+        const __m128i i1 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v1, mul), _MM_ROUND_NEAREST));
+        const __m128i i2 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v2, mul), _MM_ROUND_NEAREST));
+        const __m128i i3 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v3, mul), _MM_ROUND_NEAREST));
+        const __m128i i4 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v4, mul), _MM_ROUND_NEAREST));
+        const __m128i i5 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v5, mul), _MM_ROUND_NEAREST));
+        const __m128i i6 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v6, mul), _MM_ROUND_NEAREST));
+        const __m128i i7 = _mm_cvtps_epi32(_mm_round_ps(_mm_mul_ps(v7, mul), _MM_ROUND_NEAREST));
+
+        const __m128i i01 = _mm_packs_epi32(i0, i1);
+        const __m128i i23 = _mm_packs_epi32(i2, i3);
+        const __m128i i45 = _mm_packs_epi32(i4, i5);
+        const __m128i i67 = _mm_packs_epi32(i6, i7);
+        const __m128i i0123 = _mm_packs_epi16(i01, i23);
+        const __m128i i4567 = _mm_packs_epi16(i45, i67);
+
+        _mm_storeu_si128((__m128i *)(y[i].qs +  0), i0123);
+        _mm_storeu_si128((__m128i *)(y[i].qs + 16), i4567);
+    }
 #else
     GGML_UNUSED(nb);
     // scalar
