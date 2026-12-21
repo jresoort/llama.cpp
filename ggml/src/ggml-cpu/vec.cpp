@@ -193,6 +193,36 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     sumf += (ggml_float)_mm_cvtss_f32(g);
 
 #undef LOAD
+#elif defined(__SSE2__)
+    __m128 c0 = _mm_setzero_ps();
+    __m128 c1 = _mm_setzero_ps();
+    __m128 c2 = _mm_setzero_ps();
+    __m128 c3 = _mm_setzero_ps();
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16 <= n; i += 16) {
+        const __m128i vx0 = _mm_loadu_si128((const __m128i *)(x + i));
+        const __m128i vy0 = _mm_loadu_si128((const __m128i *)(y + i));
+        const __m128i vx1 = _mm_loadu_si128((const __m128i *)(x + i + 8));
+        const __m128i vy1 = _mm_loadu_si128((const __m128i *)(y + i + 8));
+
+        const __m128 ax0 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vx0, zero), 16));
+        const __m128 ay0 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vy0, zero), 16));
+        const __m128 ax1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vx0, zero), 16));
+        const __m128 ay1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vy0, zero), 16));
+        const __m128 ax2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vx1, zero), 16));
+        const __m128 ay2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vy1, zero), 16));
+        const __m128 ax3 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vx1, zero), 16));
+        const __m128 ay3 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vy1, zero), 16));
+
+        c0 = _mm_add_ps(c0, _mm_mul_ps(ax0, ay0));
+        c1 = _mm_add_ps(c1, _mm_mul_ps(ax1, ay1));
+        c2 = _mm_add_ps(c2, _mm_mul_ps(ax2, ay2));
+        c3 = _mm_add_ps(c3, _mm_mul_ps(ax3, ay3));
+    }
+
+    __m128 sum = _mm_add_ps(_mm_add_ps(c0, c1), _mm_add_ps(c2, c3));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sumf += (ggml_float)_mm_cvtss_f32(_mm_add_ss(sum, _mm_shuffle_ps(sum, sum, _MM_SHUFFLE(1, 1, 1, 1))));
 #elif defined(__riscv_v) && defined(__riscv_zvfbfwma)
     size_t vl = __riscv_vsetvlmax_e32m4();
 
