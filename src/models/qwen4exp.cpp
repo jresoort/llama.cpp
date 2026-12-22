@@ -243,12 +243,33 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // matmuls that read the same input: try the merged [a | b] weight the converter writes, else the separate ones
         auto create_merged = [&](llm_tensor t_merged, llm_tensor t_a, llm_tensor t_b, int64_t n_in, int64_t n_a, int64_t n_b,
-                ggml_tensor *& merged, ggml_tensor *& a, ggml_tensor *& b) {
+                ggml_tensor *& merged, ggml_tensor *& a, ggml_tensor *& b, bool split_merged = false) {
             if (flags & TENSOR_SKIP) {
                 const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
                 create_tensor(tn(t_merged, "weight", il), { n_in, n_a + n_b }, skip | TENSOR_SKIP_IF_VIRTUAL);
                 create_tensor(tn(t_a,      "weight", il), { n_in, n_a },       skip);
                 create_tensor(tn(t_b,      "weight", il), { n_in, n_b },       skip);
+                return;
+            }
+            const LLM_TN_IMPL tn_merged = tn(t_merged, "weight", il);
+            if (split_merged && ml.get_tensor_meta(tn_merged.str().c_str())) {
+                const ggml_tensor * source = ml.get_tensor_meta(tn_merged.str().c_str());
+                if (source->ne[0] != n_in || n_a < 0 || n_b < 0 ||
+                        source->ne[1] < n_a || source->ne[1] - n_a != n_b) {
+                    throw std::runtime_error(format("tensor '%s' has unexpected dimensions", tn_merged.str().c_str()));
+                }
+                const size_t row_size = ggml_row_size(source->type, n_in);
+                const size_t source_size = ggml_nbytes(source);
+                if (row_size == 0 || (size_t) n_a > source_size / row_size) {
+                    throw std::runtime_error(format("tensor '%s' has invalid dimensions", tn_merged.str().c_str()));
+                }
+                const size_t offset_b = row_size * (size_t) n_a;
+                const std::initializer_list<int64_t> source_ne = { n_in, source->ne[1] };
+                a = create_tensor(tn(t_a, "weight", il), { n_in, n_a }, flags,
+                        &tn_merged, source_ne, 0, true);
+                b = create_tensor(tn(t_b, "weight", il), { n_in, n_b }, flags,
+                        &tn_merged, source_ne, offset_b, false);
+                ml.remove_weight(tn_merged.str());
                 return;
             }
             merged = create_tensor(tn(t_merged, "weight", il), { n_in, n_a + n_b }, flags | TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
@@ -262,11 +283,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
         layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, flags);
         create_merged(LLM_TENSOR_HC_ATTN_DOWN_INJECT, LLM_TENSOR_HC_ATTN_DOWN, LLM_TENSOR_HC_ATTN_INJECT, hc_dim, hc_lr, hc,
-                layer.hc_attn_down_inject, layer.hc_attn_down, layer.hc_attn_inject);
+                layer.hc_attn_down_inject, layer.hc_attn_down, layer.hc_attn_inject, split_mode() == LLAMA_SPLIT_MODE_TENSOR);
         layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
         layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", il), { hc_lr, hc_dim }, flags);
         create_merged(LLM_TENSOR_HC_FFN_DOWN_INJECT, LLM_TENSOR_HC_FFN_DOWN, LLM_TENSOR_HC_FFN_INJECT, hc_dim, hc_lr, hc,
-                layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
+                layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject, split_mode() == LLAMA_SPLIT_MODE_TENSOR);
 
         if (!hparams.is_recr(il)) {
             // full attention: wq holds [q|gate] interleaved per head

@@ -46,6 +46,8 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
+
+        llama_tensor_weight(const llama_tensor_weight & source, const llama_file * file, size_t offset, ggml_tensor * tensor);
     };
 
     // custom comparator to sort weights more nicely by layer
@@ -248,7 +250,11 @@ struct llama_model_loader {
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const LLM_TN_IMPL * alias_source = nullptr, const std::initializer_list<int64_t> & alias_source_ne = {},
+        size_t alias_source_offset = 0, bool count_tensor = true);
+
+    void remove_weight(const std::string & name);
 
     void done_getting_tensors(bool partial = false) const;
 

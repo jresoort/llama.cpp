@@ -19,6 +19,18 @@ static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
 
+llama_model_loader::llama_tensor_weight::llama_tensor_weight(
+        const llama_tensor_weight & source, const llama_file * file, size_t offset, ggml_tensor * tensor)
+    : idx(source.idx), offs(source.offs + offset), tensor(tensor) {
+    const size_t source_size = ggml_nbytes(source.tensor);
+    const size_t tensor_size = ggml_nbytes(tensor);
+    if (offset > source_size || tensor_size > source_size - offset ||
+            source.offs + offset < source.offs || offs + tensor_size < offs || offs + tensor_size > file->size()) {
+        throw std::runtime_error(format("tensor slice '%s' is not within the source tensor or model file",
+                                        ggml_get_name(tensor)));
+    }
+}
+
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
         case GGUF_FILE_VERSION_V1: return "GGUF V1 (support until nov 2023)";
@@ -1216,7 +1228,9 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const LLM_TN_IMPL * alias_source, const std::initializer_list<int64_t> & alias_source_ne,
+        size_t alias_source_offset, bool count_tensor) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
 
@@ -1456,7 +1470,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             return nullptr;
         }
         ggml_type type = GGML_TYPE_F32;
-        const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
+        const std::string & meta_name = alias_source ? alias_source->str() : tn.str();
+        const int64_t tid = gguf_find_tensor(metadata, meta_name.c_str());
         if (tid != -1) {
             type = gguf_get_tensor_type(metadata, tid);
         }
@@ -1496,18 +1511,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
+    const std::string & source_name = alias_source ? alias_source->str() : tn.str();
+    const std::initializer_list<int64_t> & source_ne = alias_source ? alias_source_ne : ne;
+    const struct ggml_tensor * cur = check_tensor_dims(source_name, source_ne,
+            alias_source != nullptr || !(flags & TENSOR_NOT_REQUIRED), alias_source ? false : flags & TENSOR_ALLOW_RESHAPE);
     if (cur == NULL) {
         return NULL;
     }
 
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        is_lazy = lazy.add(source_name, cur, no_alloc ? nullptr : &require_weight(source_name.c_str()));
     }
 
     ggml_tensor t_meta = *cur;
-    if (flags & TENSOR_ALLOW_RESHAPE) {
+    if (alias_source || (flags & TENSOR_ALLOW_RESHAPE)) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
             if (dim == 0) {
@@ -1520,7 +1538,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    if (alias_source) {
+        const size_t source_size = ggml_nbytes(cur);
+        const size_t tensor_size = ggml_nbytes(&t_meta);
+        if (alias_source_offset > source_size || tensor_size > source_size - alias_source_offset) {
+            throw std::runtime_error(format("tensor slice '%s' is not within source tensor '%s'",
+                                            tn.str().c_str(), source_name.c_str()));
+        }
+    } else {
+        GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    }
+    ggml_set_name(&t_meta, tn.str().c_str());
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
@@ -1540,15 +1568,28 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     const bool duplicated = flags & TENSOR_DUPLICATED;
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
-    ggml_set_name(tensor, ggml_get_name(&t_meta));
+    ggml_set_name(tensor, tn.str().c_str());
 
-    if (duplicated) {
+    if (alias_source) {
+        const llama_tensor_weight & source = require_weight(source_name.c_str());
+        auto result = weights_map.emplace(tn.str(), llama_tensor_weight(source, files.at(source.idx).get(), alias_source_offset, tensor));
+        if (!result.second) {
+            throw std::runtime_error(format("tensor '%s' was already registered", tn.str().c_str()));
+        }
+        if (count_tensor) {
+            n_created++;
+        }
+    } else if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
-    } else {
+    } else if (count_tensor) {
         n_created++;
     }
 
     return tensor;
+}
+
+void llama_model_loader::remove_weight(const std::string & name) {
+    weights_map.erase(name);
 }
 
 void llama_model_loader::done_getting_tensors(bool partial) const {

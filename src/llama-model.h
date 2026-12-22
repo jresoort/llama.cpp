@@ -1133,10 +1133,14 @@ struct llama_model_base : public llama_model {
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
 
-    ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+    ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+            const LLM_TN_IMPL * alias_source = nullptr, const std::initializer_list<int64_t> & alias_source_ne = {},
+            size_t alias_source_offset = 0, bool count_tensor = true);
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
-    ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+    ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+            const LLM_TN_IMPL * alias_source = nullptr, const std::initializer_list<int64_t> & alias_source_ne = {},
+            size_t alias_source_offset = 0, bool count_tensor = true);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

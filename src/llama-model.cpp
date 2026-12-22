@@ -521,6 +521,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ffn_up_shexp_weight   ("blk\\.\\d*\\.ffn_up_shexp.weight");
     static const std::regex pattern_ffn_gate_shexp_weight ("blk\\.\\d*\\.ffn_gate_shexp.weight");
     static const std::regex pattern_ffn_down_shexp_weight ("blk\\.\\d*\\.ffn_down_shexp.weight");
+    static const std::regex pattern_hc_down_weight         ("blk\\.\\d*\\.hc_(attn|ffn)_down.weight");
+    static const std::regex pattern_hc_up_weight           ("blk\\.\\d*\\.hc_(attn|ffn)_up.weight");
 
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
@@ -648,6 +650,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
             }
+        }
+        if (is_qwen4exp && std::regex_match(tensor_name, pattern_hc_down_weight)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+        }
+        if (is_qwen4exp && std::regex_match(tensor_name, pattern_hc_up_weight)) {
+            const std::string suffix = tensor_name.find("hc_attn_up") != std::string::npos
+                    ? "hc_attn_down.weight" : "hc_ffn_down.weight";
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, suffix);
         }
 
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
@@ -1064,7 +1074,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_down_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight) ||
+                (is_qwen4exp && (std::regex_match(tensor_name, pattern_hc_down_weight) ||
+                                 std::regex_match(tensor_name, pattern_hc_up_weight)))) {
             const int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
@@ -2567,7 +2579,9 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
-ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const LLM_TN_IMPL * alias_source, const std::initializer_list<int64_t> & alias_source_ne,
+        size_t alias_source_offset, bool count_tensor) {
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
@@ -2575,7 +2589,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-        tn, ne, flags);
+        tn, ne, flags, alias_source, alias_source_ne, alias_source_offset, count_tensor);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
@@ -4284,9 +4298,11 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
     TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
 
-ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const LLM_TN_IMPL * alias_source, const std::initializer_list<int64_t> & alias_source_ne,
+        size_t alias_source_offset, bool count_tensor) {
     GGML_ASSERT(ml != nullptr);
-    return create_tensor(*ml, tn, ne, flags);
+    return create_tensor(*ml, tn, ne, flags, alias_source, alias_source_ne, alias_source_offset, count_tensor);
 }
 
 void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
