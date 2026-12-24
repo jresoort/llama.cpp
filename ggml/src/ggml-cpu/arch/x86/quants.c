@@ -1493,11 +1493,72 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__SSSE3__) && !defined(__AVX__)
+// 2 rows x 2 cols: s[0] = x0.y0, s[1] = x1.y0, s[bs] = x0.y1, s[bs+1] = x1.y1
+static void ggml_vec_dot_q8_0_q8_0_2x2_ssse3(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by) {
+    const int nb = n / QK8_0;
+
+    const block_q8_0 * GGML_RESTRICT x0 = vx;
+    const block_q8_0 * GGML_RESTRICT x1 = (const block_q8_0 *) ((const char *) vx + bx);
+    const block_q8_0 * GGML_RESTRICT y0 = vy;
+    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
+
+    const __m128i ones = _mm_set1_epi16(1);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m128i qx0_0 = _mm_loadu_si128((const __m128i *)x0[ib].qs);
+        const __m128i qx0_1 = _mm_loadu_si128((const __m128i *)x0[ib].qs + 1);
+        const __m128i qx1_0 = _mm_loadu_si128((const __m128i *)x1[ib].qs);
+        const __m128i qx1_1 = _mm_loadu_si128((const __m128i *)x1[ib].qs + 1);
+        const __m128i qy0_0 = _mm_loadu_si128((const __m128i *)y0[ib].qs);
+        const __m128i qy0_1 = _mm_loadu_si128((const __m128i *)y0[ib].qs + 1);
+        const __m128i qy1_0 = _mm_loadu_si128((const __m128i *)y1[ib].qs);
+        const __m128i qy1_1 = _mm_loadu_si128((const __m128i *)y1[ib].qs + 1);
+
+        const __m128i ax0_0 = _mm_sign_epi8(qx0_0, qx0_0);
+        const __m128i ax0_1 = _mm_sign_epi8(qx0_1, qx0_1);
+        const __m128i ax1_0 = _mm_sign_epi8(qx1_0, qx1_0);
+        const __m128i ax1_1 = _mm_sign_epi8(qx1_1, qx1_1);
+
+        // int16 sums of both halves can overflow, so add them as int32
+#define Q8_0_DOT_2X2(ax_0, ax_1, qx_0, qx_1, qy_0, qy_1) _mm_add_epi32( \
+            _mm_madd_epi16(ones, _mm_maddubs_epi16(ax_0, _mm_sign_epi8(qy_0, qx_0))), \
+            _mm_madd_epi16(ones, _mm_maddubs_epi16(ax_1, _mm_sign_epi8(qy_1, qx_1))))
+        const __m128i p00 = Q8_0_DOT_2X2(ax0_0, ax0_1, qx0_0, qx0_1, qy0_0, qy0_1);
+        const __m128i p10 = Q8_0_DOT_2X2(ax1_0, ax1_1, qx1_0, qx1_1, qy0_0, qy0_1);
+        const __m128i p01 = Q8_0_DOT_2X2(ax0_0, ax0_1, qx0_0, qx0_1, qy1_0, qy1_1);
+        const __m128i p11 = Q8_0_DOT_2X2(ax1_0, ax1_1, qx1_0, qx1_1, qy1_0, qy1_1);
+#undef Q8_0_DOT_2X2
+
+        // [p00, p10, p01, p11]
+        const __m128i p = _mm_hadd_epi32(_mm_hadd_epi32(p00, p10), _mm_hadd_epi32(p01, p11));
+
+        const float dx0 = GGML_CPU_FP16_TO_FP32(x0[ib].d);
+        const float dx1 = GGML_CPU_FP16_TO_FP32(x1[ib].d);
+        const float dy0 = GGML_CPU_FP16_TO_FP32(y0[ib].d);
+        const float dy1 = GGML_CPU_FP16_TO_FP32(y1[ib].d);
+        const __m128 d = _mm_mul_ps(_mm_set_ps(dx1, dx0, dx1, dx0), _mm_set_ps(dy1, dy1, dy0, dy0));
+
+        acc = _mm_add_ps(_mm_mul_ps(d, _mm_cvtepi32_ps(p)), acc);
+    }
+
+    _mm_storel_pi((__m64 *) s,        acc);
+    _mm_storeh_pi((__m64 *)(s + bs),  acc);
+}
+#endif
+
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
 
     assert(n % qk == 0);
+#if defined(__SSSE3__) && !defined(__AVX__)
+    if (nrc == 2) {
+        ggml_vec_dot_q8_0_q8_0_2x2_ssse3(n, s, bs, vx, bx, vy, by);
+        return;
+    }
+#endif
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
