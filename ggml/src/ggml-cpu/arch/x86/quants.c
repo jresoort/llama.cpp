@@ -20,6 +20,11 @@
 #define GROUP_MAX_EPS_IQ1_M 1e-7f
 #define GROUP_MAX_EPS_IQ1_S 1e-12f
 
+// SSSE3 q8_0 vec_dot: weight prefetch distance in blocks, 0 = off
+#ifndef GGML_CPU_Q8_0_PREFETCH
+#define GGML_CPU_Q8_0_PREFETCH 16
+#endif
+
 #define UNUSED GGML_UNUSED
 
 // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
@@ -1547,6 +1552,11 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m128 acc_1 = _mm_setzero_ps();
 
     for (; ib + 1 < nb; ib += 2) {
+#if GGML_CPU_Q8_0_PREFETCH > 0
+        // 2 blocks = 68 bytes; prefetch at +0 and +64 touches every cache line
+        _mm_prefetch((const char *)(x + ib + GGML_CPU_Q8_0_PREFETCH),      _MM_HINT_T0);
+        _mm_prefetch((const char *)(x + ib + GGML_CPU_Q8_0_PREFETCH) + 64, _MM_HINT_T0);
+#endif
         const __m128 d_0 = _mm_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib + 0].d) * GGML_CPU_FP16_TO_FP32(y[ib + 0].d));
         const __m128 d_1 = _mm_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib + 1].d) * GGML_CPU_FP16_TO_FP32(y[ib + 1].d));
 
