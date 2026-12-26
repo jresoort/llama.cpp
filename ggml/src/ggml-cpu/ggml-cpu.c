@@ -1983,7 +1983,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const bool use_2x2) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2023,6 +2024,47 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     : (i11*nb11 + i12*nb12));
 
                 char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
+
+                if (use_2x2 && ir1 + 1 < iir1 + blck_1 && ir1 + 1 < ir1_end && iir0 + 1 < ir0_end) {
+                    const struct mmid_row_mapping next = MMID_MATRIX_ROW(cur_a, ir1 + 1);
+                    const int64_t next_i11 = next.i1 % ne11;
+                    const size_t next_offset = src1_cont || src1->type != vec_dot_type
+                        ? (next_i11 + next.i2*ne11)*row_size
+                        : next_i11*nb11 + next.i2*nb12;
+                    const char * src1_next = (const char *) wdata + next_offset;
+                    char * dst_next = (char *) dst->data + next.i1*nb1 + next.i2*nb2;
+
+                    // vec_dot takes an unsigned byte stride
+                    if (src1_next < src1_col) {
+                        const char * src1_swap = src1_col;
+                        src1_col = src1_next;
+                        src1_next = src1_swap;
+                        char * dst_swap = dst_col;
+                        dst_col = dst_next;
+                        dst_next = dst_swap;
+                    }
+
+                    float tmp_next[16];
+                    const int64_t n = MIN(iir0 + blck_0, ir0_end) - iir0;
+                    int64_t r = 0;
+                    for (; r + 1 < n; r += 2) {
+                        float pair[4];
+                        vec_dot(ne00, pair, 2, src0_cur + (iir0 + r)*nb01, nb01,
+                                src1_col, src1_next - src1_col, 2);
+                        tmp[r] = pair[0];
+                        tmp[r + 1] = pair[1];
+                        tmp_next[r] = pair[2];
+                        tmp_next[r + 1] = pair[3];
+                    }
+                    if (r < n) {
+                        vec_dot(ne00, &tmp[r], 0, src0_cur + (iir0 + r)*nb01, 0, src1_col, 0, 1);
+                        vec_dot(ne00, &tmp_next[r], 0, src0_cur + (iir0 + r)*nb01, 0, src1_next, 0, 1);
+                    }
+                    from_float_dst(tmp, dst_col + iir0*nb0, n);
+                    from_float_dst(tmp_next, dst_next + iir0*nb0, n);
+                    ++ir1;
+                    continue;
+                }
 
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
@@ -2242,6 +2284,11 @@ static void ggml_compute_forward_mul_mat_id(
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+#if defined(__SSSE3__) && !defined(__AVX__) && !defined(GGML_CPU_GENERIC)
+        const bool use_2x2 = type == GGML_TYPE_Q8_0 && !params->use_ref;
+#else
+        const bool use_2x2 = false;
+#endif
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
@@ -2282,7 +2329,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata, use_2x2
             );
 
             if (nth >= nchunk0 * nchunk1) {

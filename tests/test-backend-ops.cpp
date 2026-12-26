@@ -7638,6 +7638,18 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+struct test_mul_mat_id_strided_b : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",strided_b=1"; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * b = out->src[1];
+        ggml_tensor * storage = ggml_new_tensor_3d(ctx, b->type, b->ne[0], b->ne[1] + 1, b->ne[2]);
+        out->src[1] = ggml_view_3d(ctx, storage, b->ne[0], b->ne[1], b->ne[2], storage->nb[1], storage->nb[2], 0);
+        return out;
+    }
+};
+
 // MUL_MAT_ID with weights beyond the f16 range (|w| up to 1e5), which a BF16 weight can hold
 struct test_mul_mat_id_wide_range : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -16140,6 +16152,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 96, 1, 256));
     }
+
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4, 4, false, 67, 17, 96, 72, true));
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4, 4, true, 67, 17, 96));
+    test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_F32, 4, 4, false, 67, 17, 96, 0, GGML_TYPE_COUNT, true));
+    test_cases.emplace_back(new test_mul_mat_id_strided_b(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4, 4, false, 67, 17, 96));
 
     // one token, short K (several rows per block), rows not a multiple of the block: the last block of an expert slot must not write into the next slot
     for (ggml_type type_a : all_types) {
