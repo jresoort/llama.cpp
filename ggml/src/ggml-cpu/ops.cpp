@@ -11766,24 +11766,52 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0 = ir % n_embd;
+    int64_t ir = ir0;
+    while (ir < ir1) {
+        int64_t i0 = ir % n_embd;
         const int64_t it = ir / n_embd;
+        const int64_t count = MIN(ir1 - ir, n_embd - i0);
+        int64_t done = 0;
 
-        float sum = 0.0f;
-        for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
-            float wv;
-            if (gated) {
-                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
-                wv = 1.0f / (1.0f + expf(-gv));
-            } else {
-                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+#if defined(__SSE2__) && !defined(__AVX__)
+        if constexpr (std::is_same_v<T, float>) {
+            if (gated && !params->use_ref && nbx0 == sizeof(float) && nbw0 == sizeof(float)) {
+                for (; done + 4 <= count; done += 4) {
+                    __m128 sum = _mm_setzero_ps();
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const char * xp = (const char *) x->data + (i0 + done)*nbx0 + ih*nbx1 + it*nbx2;
+                        const char * wp = (const char *) weights->data + (i0 + done)*nbw0 + ih*nbw1 + it*nbw2;
+                        const __m128 xv = _mm_loadu_ps((const float *) xp);
+                        const __m128 gv = _mm_loadu_ps((const float *) wp);
+                        const __m128 sigmoid = _mm_div_ps(_mm_set1_ps(1.0f),
+                            _mm_add_ps(_mm_set1_ps(1.0f), ggml_v_expf(_mm_sub_ps(_mm_setzero_ps(), gv))));
+                        sum = _mm_add_ps(sum, _mm_mul_ps(xv, sigmoid));
+                    }
+                    _mm_storeu_ps((float *) ((char *) dst->data + (i0 + done)*nbd0 + it*nbd1),
+                                  _mm_mul_ps(sum, _mm_set1_ps(scale)));
+                }
             }
-            sum += xv * wv;
         }
+#endif
 
-        *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        for (; done < count; ++done) {
+            const int64_t i = i0 + done;
+            float sum = 0.0f;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i*nbx0 + ih*nbx1 + it*nbx2));
+                float wv;
+                if (gated) {
+                    const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i*nbw0 + ih*nbw1 + it*nbw2));
+                    wv = 1.0f / (1.0f + expf(-gv));
+                } else {
+                    wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                }
+                sum += xv * wv;
+            }
+
+            *(T *) ((char *) dst->data + i*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        }
+        ir += count;
     }
 }
 
