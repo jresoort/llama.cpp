@@ -1,5 +1,14 @@
 # llama.cpp
 
+> [!NOTE]
+> **About this fork (jresoort/llama.cpp)**
+>
+> This fork tracks [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) and adds CPU-only work for large MoE models on older multi-socket x86 servers that have SSE4.2 but no AVX. The main target is Qwen4-35B-A3B Q8_0 on a 4-socket Xeon X7560 (Nehalem-EX, 4 NUMA nodes, 8 cores / 16 threads per node).
+>
+> The base is NUMA CPU tensor parallelism from [MonakaResearch/llama.cpp](https://github.com/MonakaResearch/llama.cpp): each NUMA node becomes its own CPU device with node-local weights and its own thread pool, and `-sm tensor` splits the tensors across the nodes. The changes below make that path work on current upstream and make it faster on SSE-only CPUs.
+>
+> See [the fork changes section](#fork-changes-and-performance) for the list of changes and their measured effect. The rest of this README is the upstream README.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
@@ -16,6 +25,64 @@
 [v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
 
 </div>
+
+## Fork changes and performance
+
+### Usage
+
+Build for an SSE4.2-only x86 CPU:
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_SSE42=ON \
+  -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF \
+  -DGGML_BMI2=OFF -DGGML_OPENMP=ON -DGGML_BLAS=OFF \
+  -DCMAKE_C_FLAGS="-DGGML_CPU_Q8_0_PREFETCH=32"
+cmake --build build -j
+```
+
+Run with one CPU device per NUMA node and tensor split:
+
+```sh
+GGML_CPU_FTZ=1 GGML_CPU_NUMA_DEVICES=1 ./build/bin/llama-bench -hf unsloth/Qwen4-35B-A3B-GGUF:Q8_0 \
+  -t 64 -sm tensor -ctk q8_0 -ctv q8_0 -lm dio
+```
+
+| Setting | Effect |
+|---|---|
+| `GGML_CPU_NUMA_DEVICES=1` | Expose one CPU device per NUMA node, needed for `-sm tensor` on CPU. `-t` is divided over the nodes. |
+| `GGML_CPU_FTZ=1` | Turn on flush-to-zero and denormals-are-zero in the compute threads. Off by default. |
+| `GGML_BARRIER_PROF=1` | Diagnostic only: print barrier wait per op and an all-reduce skew report per node. |
+| `GGML_CPU_Q8_0_PREFETCH=N` | Compile-time prefetch distance in Q8_0 blocks for the SSSE3 Q8_0 dot product. Default 16, 0 turns it off. 32 was best on the X7560. |
+| `-lm dio` | Read weights with direct I/O. This keeps the file cache from filling one node and swapping out the weights of another. |
+
+### Changes
+
+All numbers are `llama-bench` on the 4-socket X7560 with Qwen4-35B-A3B Q8_0, `-t 64 -sm tensor -ctk q8_0 -ctv q8_0`, in tokens/s (pp512 / tg128). Each change was measured against the build before it, so the gains are not independent. Other models and CPUs will see different results.
+
+| Change | Commit | pp512 | tg128 | Effect |
+|---|---|---:|---:|---|
+| Port NUMA CPU tensor parallelism to current upstream | `9d3bec202` | - | - | Fixes `LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices` with `GGML_CPU_NUMA_DEVICES=1`. |
+| SSSE3 path for `ggml_vec_dot_q8_0_q8_0` | `f3bc515ca` | - | - | +15-17% pp, +26-27% tg. Q8_0 matmuls used scalar code without AVX. |
+| Split the Qwen4 shared expert with `-sm tensor` | `a3ea55d9e` | - | - | Every node held and computed the full shared expert before. Not measured on its own; estimated +3-4% tg. |
+| `GGML_BARRIER_PROF` barrier and all-reduce profiler | `441978f4a`, `8dd6eb41d` | - | - | Diagnostic only, no effect when off. |
+| No index division in the DSV4 HC pre/post kernels | `0801b7820` | 27.90 -> 30.43 | 10.36 -> 10.75 | +9.1% pp, +3.8% tg. Output is bit-identical. Measured on its own branch; merged here after the SSE HC_PRE change below. |
+| Opt-in FTZ/DAZ (`GGML_CPU_FTZ=1`) | `9456c9e7b` | 30.47 -> 32.00 | 10.71 -> 10.89 | +5.0% pp, +1.7% tg. Denormals cost about 110x more per step on this CPU. No measured KL divergence change. |
+| SSE2 path for `ggml_vec_dot_bf16` | `10b47dbfd` | 32.00 -> 33.15 | 10.89 -> 11.01 | +3.6% pp, +1.1% tg (BF16 indexer projections). |
+| SSE4.1 path for `quantize_row_q8_0` | `f7df274f8` | 33.15 -> 34.46 | 11.01 -> 11.20 | +4.0% pp, +1.7% tg. |
+| Split the Qwen4 hyper-connections with `-sm tensor` | `292f22ea7` | 34.46 -> 35.68 | 11.20 -> 12.02 | +3.5% pp, +7.3% tg. |
+| Weight prefetch in the SSSE3 Q8_0 dot product | `dbd7cbe21` | see below | see below | With 2x2 on: prefetch 0 gave 36.43 / 11.63, 32 gave 35.90 / 12.71 (-1.5% pp, +9.3% tg). |
+| SSSE3 2x2 Q8_0 kernel for dense `MUL_MAT` | `364de923e` | 35.68 -> 35.92 | 12.02 -> 12.57 | Combined with prefetch 16. Each weight block is loaded once for two activation rows. |
+| SSSE3 2x2 Q8_0 kernel for expert `MUL_MAT_ID` | `a2243e1ca` | 35.90 -> 38.40 | 12.71 -> 12.70 | +7.0% pp, no change in tg. |
+| SSE2 sigmoid in gated HC_PRE | `33cc53f6d` | 38.40 -> 39.78 | 12.70 -> 12.88 | +3.6% pp, +1.4% tg. |
+| Split gated delta net state rows across threads | `4948e3ac8` | 39.78 -> 40.51 | 12.88 -> 13.00 | +1.8% pp, +0.9% tg. Helps when a node has more threads than heads (8 heads, 16 threads per node here). |
+
+Last full measurement: **40.51 pp512 / 13.00 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. The HC index-division change and the latest upstream merge are not in that number yet; benchmark again after you update.
+
+Notes:
+
+- The SSE kernels are only used on x86 builds without AVX. AVX/AVX2 builds keep their existing code paths.
+- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) gave 52.99 pp512 but only 2.97 tg128 at 32 threads. Tensor split is about 4x faster for decode, but prompt processing still has a gap.
+- To check correctness: `test-backend-ops -o MUL_MAT_ID`, `-o GATED_DELTA_NET`, `-o DSV4_HC_PRE` and `-o DSV4_HC_POST`, and `test-llama-archs -a qwen4exp`.
 
 ## Description
 
