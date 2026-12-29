@@ -81,7 +81,7 @@ Last full measurement: **45.62 pp512 / 13.59 tg128**, against 35.68 / 12.02 befo
 Notes:
 
 - The SSE kernels are only used on x86 builds without AVX. AVX/AVX2 builds keep their existing code paths.
-- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) gave 52.99 pp512 but only 2.97 tg128 at 32 threads. Tensor split is about 4x faster for decode, but prompt processing still has a gap.
+- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) on the current build gave 65.91 / 3.36 at 32 threads and 69.70 / 2.95 at 64 threads. At 64 threads, tensor split is about 4.6x faster for decode, but the single device is about 53% faster for prompt processing.
 - To check correctness: `test-backend-ops -o MUL_MAT_ID`, `-o GATED_DELTA_NET`, `-o DSV4_HC_PRE` and `-o DSV4_HC_POST`, and `test-llama-archs -a qwen4exp`.
 
 ## Description
