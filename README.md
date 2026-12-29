@@ -76,7 +76,7 @@ All numbers are `llama-bench` on the 4-socket X7560 with Qwen4-35B-A3B Q8_0, `-t
 | SSE2 sigmoid in gated HC_PRE | `33cc53f6d` | 38.40 -> 39.78 | 12.70 -> 12.88 | +3.6% pp, +1.4% tg. |
 | Split gated delta net state rows across threads | `4948e3ac8` | 39.78 -> 40.51 | 12.88 -> 13.00 | +1.8% pp, +0.9% tg. Helps when a node has more threads than heads (8 heads, 16 threads per node here). |
 
-Last full measurement: **40.51 pp512 / 13.00 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. The HC index-division change and the latest upstream merge are not in that number yet; benchmark again after you update.
+Last full measurement: **45.62 pp512 / 13.59 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. It includes the HC index-division change and the upstream merge `68cef8f37`, which together moved it from 40.51 / 13.00 (+12.6% pp, +4.5% tg). Their separate effects were not measured.
 
 Notes:
 
