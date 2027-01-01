@@ -135,6 +135,64 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
 }
 
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
+#if defined(__SSE2__) && !defined(__AVX__)
+    // 2 rows x 2 cols: each widened load is used twice
+    // s[0] = x0.y0, s[1] = x1.y0, s[bs] = x0.y1, s[bs + 1] = x1.y1
+    if (nrc == 2) {
+        const ggml_bf16_t * GGML_RESTRICT x1 = (const ggml_bf16_t *) ((const char *) x + bx);
+        const ggml_bf16_t * GGML_RESTRICT y1 = (const ggml_bf16_t *) ((const char *) y + by);
+        const __m128i zero = _mm_setzero_si128();
+        __m128 c00 = _mm_setzero_ps();
+        __m128 c10 = _mm_setzero_ps();
+        __m128 c01 = _mm_setzero_ps();
+        __m128 c11 = _mm_setzero_ps();
+        int j = 0;
+        for (; j + 8 <= n; j += 8) {
+            const __m128i vx0 = _mm_loadu_si128((const __m128i *)(x  + j));
+            const __m128i vx1 = _mm_loadu_si128((const __m128i *)(x1 + j));
+            const __m128i vy0 = _mm_loadu_si128((const __m128i *)(y  + j));
+            const __m128i vy1 = _mm_loadu_si128((const __m128i *)(y1 + j));
+
+            // BF16 is the high half of F32: interleave zeros below
+            const __m128 x0l = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vx0));
+            const __m128 x0h = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vx0));
+            const __m128 x1l = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vx1));
+            const __m128 x1h = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vx1));
+            const __m128 y0l = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vy0));
+            const __m128 y0h = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vy0));
+            const __m128 y1l = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vy1));
+            const __m128 y1h = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vy1));
+
+            c00 = _mm_add_ps(c00, _mm_add_ps(_mm_mul_ps(x0l, y0l), _mm_mul_ps(x0h, y0h)));
+            c10 = _mm_add_ps(c10, _mm_add_ps(_mm_mul_ps(x1l, y0l), _mm_mul_ps(x1h, y0h)));
+            c01 = _mm_add_ps(c01, _mm_add_ps(_mm_mul_ps(x0l, y1l), _mm_mul_ps(x0h, y1h)));
+            c11 = _mm_add_ps(c11, _mm_add_ps(_mm_mul_ps(x1l, y1l), _mm_mul_ps(x1h, y1h)));
+        }
+
+        // horizontal sums of the 4 accumulators into [c00, c10, c01, c11]
+        const __m128 t0 = _mm_add_ps(_mm_unpacklo_ps(c00, c10), _mm_unpackhi_ps(c00, c10));
+        const __m128 t1 = _mm_add_ps(_mm_unpacklo_ps(c01, c11), _mm_unpackhi_ps(c01, c11));
+        float r[4];
+        _mm_storeu_ps(r, _mm_add_ps(_mm_movelh_ps(t0, t1), _mm_movehl_ps(t1, t0)));
+
+        for (; j < n; ++j) {
+            const float fx0 = GGML_BF16_TO_FP32(x[j]);
+            const float fx1 = GGML_BF16_TO_FP32(x1[j]);
+            const float fy0 = GGML_BF16_TO_FP32(y[j]);
+            const float fy1 = GGML_BF16_TO_FP32(y1[j]);
+            r[0] += fx0*fy0;
+            r[1] += fx1*fy0;
+            r[2] += fx0*fy1;
+            r[3] += fx1*fy1;
+        }
+
+        s[0]      = r[0];
+        s[1]      = r[1];
+        s[bs]     = r[2];
+        s[bs + 1] = r[3];
+        return;
+    }
+#endif
     assert(nrc == 1);
     GGML_UNUSED(nrc);
     GGML_UNUSED(bx);
@@ -205,14 +263,14 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
         const __m128i vx1 = _mm_loadu_si128((const __m128i *)(x + i + 8));
         const __m128i vy1 = _mm_loadu_si128((const __m128i *)(y + i + 8));
 
-        const __m128 ax0 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vx0, zero), 16));
-        const __m128 ay0 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vy0, zero), 16));
-        const __m128 ax1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vx0, zero), 16));
-        const __m128 ay1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vy0, zero), 16));
-        const __m128 ax2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vx1, zero), 16));
-        const __m128 ay2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpacklo_epi16(vy1, zero), 16));
-        const __m128 ax3 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vx1, zero), 16));
-        const __m128 ay3 = _mm_castsi128_ps(_mm_slli_epi32(_mm_unpackhi_epi16(vy1, zero), 16));
+        const __m128 ax0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vx0));
+        const __m128 ay0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vy0));
+        const __m128 ax1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vx0));
+        const __m128 ay1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vy0));
+        const __m128 ax2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vx1));
+        const __m128 ay2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, vy1));
+        const __m128 ax3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vx1));
+        const __m128 ay3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, vy1));
 
         c0 = _mm_add_ps(c0, _mm_mul_ps(ax0, ay0));
         c1 = _mm_add_ps(c1, _mm_mul_ps(ax1, ay1));
