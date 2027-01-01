@@ -663,6 +663,17 @@ struct ggml_bprof_stat {
     int64_t n_bar;
 };
 
+// a segment is all nodes after the previous all-reduce up to and including the next one, named after the all-reduce input without layer suffix
+#define GGML_BPROF_SEG_CAP  64
+#define GGML_BPROF_SEG_NAME 48
+
+struct ggml_bprof_seg {
+    char    name[GGML_BPROF_SEG_NAME];
+    int64_t n_ar; // all-reduces with this name
+    double  wall;
+    double  key_wall[GGML_BPROF_KEY_COUNT];
+};
+
 struct ggml_barrier_prof {
     uint64_t * arr; // [n_threads][GGML_BPROF_CAP]
     uint64_t * dep; // [n_threads][GGML_BPROF_CAP]
@@ -681,6 +692,11 @@ struct ggml_barrier_prof {
     double     lead[GGML_MAX_N_THREADS]; // time the last thread arrived after the second last
     double     wait[GGML_MAX_N_THREADS];
     struct ggml_bprof_stat stat[GGML_BPROF_KEY_COUNT];
+    struct ggml_bprof_seg  seg[GGML_BPROF_SEG_CAP];
+    int                    n_seg;
+    int64_t                n_ar;
+    int16_t *              seg_of; // [seg_of_cap], segment of each graph node
+    int                    seg_of_cap;
 };
 
 static uint64_t ggml_bprof_ns(void) {
@@ -764,6 +780,51 @@ static void ggml_bprof_key_name(int key, char * buf, size_t size) {
     }
 }
 
+static bool ggml_bprof_is_allreduce(const struct ggml_tensor * node) {
+    return node->op == GGML_OP_CUSTOM && node->name[0] == '\0' && node->src[0] != NULL;
+}
+
+// -1 if there is no free segment
+static int ggml_bprof_seg_find(struct ggml_barrier_prof * p, const char * name) {
+    char base[GGML_BPROF_SEG_NAME];
+    snprintf(base, sizeof(base), "%s", name);
+    char * dash = strrchr(base, '-');
+    if (dash != NULL && dash[1] != '\0' && strspn(dash + 1, "0123456789") == strlen(dash + 1)) {
+        *dash = '\0';
+    }
+    for (int s = 0; s < p->n_seg; s++) {
+        if (strcmp(p->seg[s].name, base) == 0) {
+            return s;
+        }
+    }
+    if (p->n_seg == GGML_BPROF_SEG_CAP) {
+        return -1;
+    }
+    snprintf(p->seg[p->n_seg].name, GGML_BPROF_SEG_NAME, "%s", base);
+    return p->n_seg++;
+}
+
+// segment of each node: walk back from the graph end, every all-reduce starts a new segment
+static void ggml_bprof_seg_map(struct ggml_barrier_prof * p, const struct ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes > p->seg_of_cap) {
+        free(p->seg_of);
+        p->seg_of     = malloc(sizeof(int16_t)*(size_t) cgraph->n_nodes);
+        p->seg_of_cap = cgraph->n_nodes;
+    }
+    int cur = ggml_bprof_seg_find(p, "(graph end)");
+    for (int i = cgraph->n_nodes - 1; i >= 0; i--) {
+        const struct ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_bprof_is_allreduce(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            cur = ggml_bprof_seg_find(p, node->src[0]->name);
+            if (cur >= 0) {
+                p->seg[cur].n_ar++;
+            }
+            p->n_ar++;
+        }
+        p->seg_of[i] = (int16_t) cur;
+    }
+}
+
 // run on the main thread after each graph
 static void ggml_bprof_collect(struct ggml_threadpool * tp, const struct ggml_cgraph * cgraph) {
     struct ggml_barrier_prof * p = tp->prof;
@@ -777,6 +838,8 @@ static void ggml_bprof_collect(struct ggml_threadpool * tp, const struct ggml_cg
         nb = GGML_BPROF_CAP;
     }
     uint64_t t_prev = p->t_start;
+    ggml_bprof_seg_map(p, cgraph);
+    const int seg_end = ggml_bprof_seg_find(p, "(graph end)");
     for (int b = 0; b < nb; b++) {
         uint64_t max_arr = 0;
         uint64_t max_arr2 = 0; // second latest arrival
@@ -809,7 +872,8 @@ static void ggml_bprof_collect(struct ggml_threadpool * tp, const struct ggml_cg
         p->lead[last] += (double) (max_arr - max_arr2);
 
         const int32_t tag = p->tag[b];
-        struct ggml_bprof_stat * s = &p->stat[ggml_bprof_key(cgraph, tag)];
+        const int key = ggml_bprof_key(cgraph, tag);
+        struct ggml_bprof_stat * s = &p->stat[key];
         s->imb += imb;
         s->lat += lat;
         s->rel += (double) (max_dep - max_arr);
@@ -818,6 +882,12 @@ static void ggml_bprof_collect(struct ggml_threadpool * tp, const struct ggml_cg
             const uint64_t t0 = p->dep[b];
             s->wall += (double) (t0 - t_prev);
             s->thr  += (double) n * (double) (t0 - t_prev);
+            const int idx = tag & GGML_BPROF_IDX_MASK;
+            const int seg = idx < cgraph->n_nodes ? p->seg_of[idx] : seg_end;
+            if (seg >= 0) {
+                p->seg[seg].wall          += (double) (t0 - t_prev);
+                p->seg[seg].key_wall[key] += (double) (t0 - t_prev);
+            }
             t_prev = t0;
             if (tag & GGML_BPROF_END) {
                 s->n_node++;
@@ -891,6 +961,45 @@ static void ggml_bprof_report(struct ggml_threadpool * tp) {
             100.0*s->imb/thr, 100.0*s->lat/thr, 100.0*(s->thr - s->imb - s->lat)/thr, s->rel*ns_per_tick/(double) s->n_bar);
     }
 
+    if (p->n_ar > 0) {
+        BPROF_PRINT("barrier-prof: segment = nodes after the previous all-reduce up to and including this one, compute = wall - all-reduce, top ops exclude the all-reduce\n");
+        BPROF_PRINT("barrier-prof: %-24s %6s %10s %10s %10s  %s\n", "segment", "ar/g", "wall ms/g", "comp ms/g", "ar ms/g", "top ops ms/g");
+        int segs[GGML_BPROF_SEG_CAP];
+        for (int s = 0; s < p->n_seg; s++) {
+            segs[s] = s;
+        }
+        for (int i = 1; i < p->n_seg; i++) {
+            for (int j = i; j > 0 && p->seg[segs[j]].wall > p->seg[segs[j - 1]].wall; j--) {
+                const int t = segs[j]; segs[j] = segs[j - 1]; segs[j - 1] = t;
+            }
+        }
+        const double ms = ns_per_tick/ng/1e6;
+        for (int i = 0; i < p->n_seg; i++) {
+            const struct ggml_bprof_seg * sg = &p->seg[segs[i]];
+            const double ar = sg->key_wall[GGML_BPROF_KEY_AR];
+            BPROF_PRINT("barrier-prof: %-24s %6.1f %10.3f %10.3f %10.3f ", sg->name, sg->n_ar/ng, sg->wall*ms, (sg->wall - ar)*ms, ar*ms);
+            // top 4 ops by wall
+            bool used[GGML_BPROF_KEY_COUNT] = { false };
+            used[GGML_BPROF_KEY_AR] = true;
+            for (int t = 0; t < 4; t++) {
+                int best = -1;
+                for (int k = 0; k < GGML_BPROF_KEY_COUNT; k++) {
+                    if (!used[k] && sg->key_wall[k] > 0.0 && (best < 0 || sg->key_wall[k] > sg->key_wall[best])) {
+                        best = k;
+                    }
+                }
+                if (best < 0) {
+                    break;
+                }
+                used[best] = true;
+                char name[64];
+                ggml_bprof_key_name(best, name, sizeof(name));
+                BPROF_PRINT(" %s %.2f", name, sg->key_wall[best]*ms);
+            }
+            BPROF_PRINT("\n");
+        }
+    }
+
     BPROF_PRINT("barrier-prof: thread: last arrivals/graph, straggler ms/graph (last arrival - second last), imbalance wait ms/graph\n");
     for (int i = 0; i < tp->n_threads; i++) {
         BPROF_PRINT("barrier-prof:   %3d: %8.1f %8.3f %8.3f\n", i, p->n_last[i]/ng, p->lead[i]*ns_per_tick/ng/1e6, p->wait[i]*ns_per_tick/ng/1e6);
@@ -909,6 +1018,7 @@ static void ggml_bprof_free(struct ggml_barrier_prof * p) {
     free(p->arr);
     free(p->dep);
     free(p->tag);
+    free(p->seg_of);
     free(p);
 }
 

@@ -130,6 +130,7 @@ struct ggml_backend_cpu_context {
     int                 numa_max_threads; // 0 = no limit, else CPUs of the smallest node in TP (comm_init)
     int                 numa_n_nodes;     // NUMA nodes in TP
     int                 numa_cap_node;    // smallest node in TP, it logs the error
+    uint64_t            graph_seq;        // graphs computed, lets the all-reduce profiler count graphs
 };
 
 static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
@@ -276,6 +277,7 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
+    cpu_ctx->graph_seq++;
     return ggml_graph_compute(cgraph, &cplan);
 }
 
@@ -325,6 +327,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->numa_max_threads    = 0;
     ctx->numa_n_nodes        = 0;
     ctx->numa_cap_node       = -1;
+    ctx->graph_seq           = 0;
 
     ggml_backend_t cpu_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
@@ -1128,6 +1131,8 @@ struct ggml_backend_cpu_comm_context {
     bool                                     prof = false;
     std::atomic<uint64_t>                    prof_arr[2][GGML_BACKEND_META_MAX_DEVICES]; // [face][rank]
     std::map<std::string, ggml_backend_cpu_comm_prof_stat> prof_stats;
+    uint64_t                                 prof_n_graph   = 0; // graphs with an all-reduce
+    uint64_t                                 prof_graph_seq = 0; // graph_seq of rank 0 at the last all-reduce
 
     ggml_backend_cpu_comm_context(ggml_backend_t * backends_in, size_t n) :
         n_backends(n),
@@ -1215,11 +1220,7 @@ void ggml_backend_cpu_comm_context::prof_report() const {
         out += "\n";
     };
 
-    // every node runs once per graph, so the count of the most frequent node is the number of graphs
-    uint64_t n_graphs = 0;
-    for (const auto & it : prof_stats) {
-        n_graphs = std::max(n_graphs, it.second.n);
-    }
+    const uint64_t n_graphs = std::max<uint64_t>(prof_n_graph, 1);
     const double ng = (double) n_graphs;
 
     snprintf(buf, sizeof(buf), "allreduce-prof: ranks %d, graphs %llu, all-reduces/graph %.1f; times are ms per graph, measured on thread 0 of each rank\n",
@@ -1372,6 +1373,11 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
             }
         }
         ggml_backend_cpu_comm_prof_stat & st = ctx->prof_stats[dst->src[0]->name];
+        const uint64_t seq = ((const ggml_backend_cpu_context *) ctx->backends[0]->context)->graph_seq;
+        if (seq != ctx->prof_graph_seq) {
+            ctx->prof_graph_seq = seq;
+            ctx->prof_n_graph++;
+        }
         st.n++;
         st.skew_ns += (double) (t_max - t_min);
         for (size_t r = 0; r < n; r++) {

@@ -51,7 +51,7 @@ GGML_CPU_FTZ=1 GGML_CPU_NUMA_DEVICES=1 ./build/bin/llama-bench -hf unsloth/Qwen4
 |---|---|
 | `GGML_CPU_NUMA_DEVICES=1` | Expose one CPU device per NUMA node, needed for `-sm tensor` on CPU. `-t` is divided over the nodes. |
 | `GGML_CPU_FTZ=1` | Turn on flush-to-zero and denormals-are-zero in the compute threads. Off by default. |
-| `GGML_BARRIER_PROF=1` | Diagnostic only: print barrier wait per op and an all-reduce skew report per node. |
+| `GGML_BARRIER_PROF=1` | Diagnostic only: print barrier wait per op, time per rank between all-reduces, and an all-reduce skew report per node. |
 | `GGML_CPU_Q8_0_PREFETCH=N` | Compile-time prefetch distance in Q8_0 blocks for the SSSE3 Q8_0 dot product. Default 16, 0 turns it off. 32 was best on the X7560. |
 | `-lm dio` | Read weights with direct I/O. This keeps the file cache from filling one node and swapping out the weights of another. |
 
