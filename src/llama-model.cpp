@@ -1066,6 +1066,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
 
+        // hc_down has only hc_low_rank rows (e.g. 256): 128-row granularity leaves half of 4 devices idle
+        if (is_qwen4exp && (std::regex_match(tensor_name, pattern_hc_down_weight) ||
+                            std::regex_match(tensor_name, pattern_hc_up_weight))) {
+            GGML_ASSERT(segments.size() == 1);
+            return {std::lcm(blck_size, int64_t(32))};
+        }
+
         // FFN
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
@@ -1073,9 +1080,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_down_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight) ||
-                (is_qwen4exp && (std::regex_match(tensor_name, pattern_hc_down_weight) ||
-                                 std::regex_match(tensor_name, pattern_hc_up_weight)))) {
+                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
             const int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
