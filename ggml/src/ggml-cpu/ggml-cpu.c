@@ -678,6 +678,18 @@ struct ggml_bprof_seg {
     double  key_wall[GGML_BPROF_KEY_COUNT];
 };
 
+// matmul wall per weight name, without the "blk.N." prefix
+#define GGML_BPROF_W_CAP 96
+
+struct ggml_bprof_w {
+    char    name[GGML_BPROF_SEG_NAME];
+    int     key;
+    int64_t ne[2]; // local src0 shape
+    int64_t ne11;  // src1 columns
+    int64_t n_node;
+    double  wall;
+};
+
 struct ggml_barrier_prof {
     uint64_t * arr; // [n_threads][GGML_BPROF_CAP]
     uint64_t * dep; // [n_threads][GGML_BPROF_CAP]
@@ -701,7 +713,37 @@ struct ggml_barrier_prof {
     int64_t                n_ar;
     int16_t *              seg_of; // [seg_of_cap], segment of each graph node
     int                    seg_of_cap;
+    struct ggml_bprof_w    w[GGML_BPROF_W_CAP];
+    int                    n_w;
 };
+
+static void ggml_bprof_w_add(struct ggml_barrier_prof * p, const struct ggml_tensor * node, int key, double wall) {
+    const struct ggml_tensor * src0 = node->src[0];
+    const char * name = src0->name;
+    if (strncmp(name, "blk.", 4) == 0) {
+        const char * dot = strchr(name + 4, '.');
+        name = dot != NULL ? dot + 1 : name;
+    }
+    int i = 0;
+    for (; i < p->n_w; i++) {
+        if (p->w[i].key == key && strcmp(p->w[i].name, name) == 0) {
+            break;
+        }
+    }
+    if (i == p->n_w) {
+        if (p->n_w == GGML_BPROF_W_CAP) {
+            return;
+        }
+        struct ggml_bprof_w * w = &p->w[p->n_w++];
+        snprintf(w->name, sizeof(w->name), "%s", name[0] != '\0' ? name : "(no name)");
+        w->key   = key;
+        w->ne[0] = src0->ne[0];
+        w->ne[1] = src0->ne[1];
+        w->ne11  = node->op == GGML_OP_MUL_MAT_ID ? node->src[1]->ne[2] : node->src[1]->ne[1];
+    }
+    p->w[i].n_node++;
+    p->w[i].wall += wall;
+}
 
 static uint64_t ggml_bprof_ns(void) {
 #if defined(_WIN32)
@@ -892,6 +934,10 @@ static void ggml_bprof_collect(struct ggml_threadpool * tp, const struct ggml_cg
                 p->seg[seg].wall          += (double) (t0 - t_prev);
                 p->seg[seg].key_wall[key] += (double) (t0 - t_prev);
             }
+            if (!(tag & GGML_BPROF_FUSED) && idx < cgraph->n_nodes &&
+                    (cgraph->nodes[idx]->op == GGML_OP_MUL_MAT || cgraph->nodes[idx]->op == GGML_OP_MUL_MAT_ID)) {
+                ggml_bprof_w_add(p, cgraph->nodes[idx], key, (double) (t0 - t_prev));
+            }
             t_prev = t0;
             if (tag & GGML_BPROF_END) {
                 s->n_node++;
@@ -932,7 +978,7 @@ static void ggml_bprof_report(struct ggml_threadpool * tp) {
         rel += p->stat[k].rel;
     }
 
-    const size_t size = 1 << 16;
+    const size_t size = 1 << 17;
     char * buf = malloc(size);
     size_t len = 0;
 #define BPROF_PRINT(...) do { if (len < size) { len += snprintf(buf + len, size - len, __VA_ARGS__); } } while (0)
@@ -1001,6 +1047,29 @@ static void ggml_bprof_report(struct ggml_threadpool * tp) {
                 BPROF_PRINT(" %s %.2f", name, sg->key_wall[best]*ms);
             }
             BPROF_PRINT("\n");
+        }
+    }
+
+    if (p->n_w > 0) {
+        BPROF_PRINT("barrier-prof: matmul by weight, shape = local src0 ne0 x ne1, src1 columns\n");
+        BPROF_PRINT("barrier-prof: %-32s %-16s %16s %6s %8s %10s %8s\n", "weight", "op", "shape", "ne11", "nodes/g", "wall ms/g", "ms/node");
+        int ws[GGML_BPROF_W_CAP];
+        for (int i = 0; i < p->n_w; i++) {
+            ws[i] = i;
+        }
+        for (int i = 1; i < p->n_w; i++) {
+            for (int j = i; j > 0 && p->w[ws[j]].wall > p->w[ws[j - 1]].wall; j--) {
+                const int t = ws[j]; ws[j] = ws[j - 1]; ws[j - 1] = t;
+            }
+        }
+        for (int i = 0; i < p->n_w; i++) {
+            const struct ggml_bprof_w * w = &p->w[ws[i]];
+            char op[64];
+            char shape[32];
+            ggml_bprof_key_name(w->key, op, sizeof(op));
+            snprintf(shape, sizeof(shape), "%lldx%lld", (long long) w->ne[0], (long long) w->ne[1]);
+            BPROF_PRINT("barrier-prof: %-32s %-16s %16s %6lld %8.1f %10.3f %8.3f\n", w->name, op, shape, (long long) w->ne11,
+                w->n_node/ng, w->wall*ns_per_tick/ng/1e6, w->wall*ns_per_tick/(double) w->n_node/1e6);
         }
     }
 
