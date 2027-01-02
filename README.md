@@ -80,13 +80,14 @@ All numbers are `llama-bench` on the 4-socket X7560 with Qwen4-35B-A3B Q8_0, `-t
 | SSE2 2x2 BF16 kernel for `MUL_MAT` | `10d59788e` | 46.62 -> 47.58 | 14.26 -> 14.27 | +2.1% pp. `MUL_MAT:bf16` went from 394 to 182 ms per pp512 graph. |
 | Reduce-scatter + all-gather for large NUMA all-reduces | `8d6d54021` | 47.53 -> 53.01 | 14.29 -> 14.26 | +11.5% pp, no change in tg. On 4 nodes, cross-socket writes drop from 3x to 1.5x the tensor size. Measured with `GGML_CPU_ALLREDUCE_RS_MIN` set very large to turn it off. |
 | Split Qwen4 attention by Q heads over mirrored K/V | `100d618b5` | 53.01 -> 56.67 | 14.26 -> 14.84 | +6.9% pp, +4.1% tg. With 2 KV heads on 4 nodes, attention ran on only 2 nodes. Now K/V and the KV cache are mirrored and every node gets 4 Q heads. |
+| Thread `RMS_NORM` over all rows | `512d49428` | 56.67 -> 57.34 | 14.84 -> 14.82 | +1.2% pp, no change in tg. The threads were split over dim 1 only, so the HC norm [n_embd, hc, T] used only hc threads per node. |
 
-Last full measurement: **56.67 pp512 / 14.84 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. The HC index-division change and the upstream merge `68cef8f37` together moved the result from 40.51 / 13.00 to 45.62 / 13.59 (+12.6% pp, +4.5% tg). Their separate effects were not measured.
+Last full measurement: **57.34 pp512 / 14.82 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. The HC index-division change and the upstream merge `68cef8f37` together moved the result from 40.51 / 13.00 to 45.62 / 13.59 (+12.6% pp, +4.5% tg). Their separate effects were not measured.
 
 Notes:
 
 - The SSE kernels are only used on x86 builds without AVX. AVX/AVX2 builds keep their existing code paths.
-- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) on the current build gave 65.91 / 3.36 at 32 threads and 69.70 / 2.95 at 64 threads. At 64 threads, tensor split is about 5.0x faster for decode, but the single device is about 23% faster for prompt processing (69.70 against 56.67).
+- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) on the current build gave 65.91 / 3.36 at 32 threads and 69.70 / 2.95 at 64 threads. At 64 threads, tensor split is about 5.0x faster for decode, but the single device is about 22% faster for prompt processing (69.70 against 57.34). The single-device number was measured before the `RMS_NORM` change.
 - To check correctness: `test-backend-ops -o MUL_MAT_ID`, `-o GATED_DELTA_NET`, `-o DSV4_HC_PRE` and `-o DSV4_HC_POST`, and `test-llama-archs -a qwen4exp`.
 
 ## Description
