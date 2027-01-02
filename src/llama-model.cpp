@@ -599,6 +599,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {axis, tensor_axis_0, il, rotation};
     };
 
+    // fewer KV heads than devices: split Q by heads and mirror K/V so that no device idles in the attention,
+    // Q and attn_output are segmented per KV group so that the local GQA ratio maps each Q head to its KV head
+    auto qwen4exp_mirror_kv = [&](uint32_t il) -> bool {
+        if (!is_qwen4exp || hparams.is_recr(il) || hparams.n_head_kv(il) >= ud->n_devices) {
+            return false;
+        }
+        return ud->model->get_tensor(("blk." + std::to_string(il) + ".attn_q.weight").c_str()) != nullptr;
+    };
+
     auto get_tensor_config = [&]() -> tensor_config {
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
@@ -667,6 +676,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // the PLE table is model-level and its conv is mirrored, so every device runs the whole conv and needs the whole history
         if (std::regex_match(tensor_name, pattern_ple_r_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+
+        if (is_qwen4exp && (std::regex_match(tensor_name, pattern_kv_weight) || std::regex_match(tensor_name, pattern_kv_bias) ||
+                std::regex_match(tensor_name, pattern_kv_cache))) {
+            const tensor_config tc = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            if (qwen4exp_mirror_kv(tc.il)) {
+                return tc;
+            }
         }
 
         // standard attention
@@ -782,6 +799,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t d_inner = hparams.n_head(il) * hparams.n_embd_head_kda;
             GGML_ASSERT(tensor->ne[axis] % d_inner == 0);
             return {{d_inner, uint32_t(tensor->ne[axis] / d_inner)}};
+        }
+        if (qwen4exp_mirror_kv(il) && (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_q_bias) ||
+                std::regex_match(tensor_name, pattern_attn_out_weight))) {
+            const int64_t n_head_kv = hparams.n_head_kv(il);
+            GGML_ASSERT(tensor->ne[axis] % n_head_kv == 0);
+            return {{tensor->ne[axis] / n_head_kv, uint32_t(n_head_kv)}};
         }
         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
@@ -985,6 +1008,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
             const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
+            if (qwen4exp_mirror_kv(il)) {
+                // Q and attn_output must get the same heads, attn_output is split inside rows so it needs whole blocks
+                const int64_t n_embd_head_v = hparams.n_embd_head_v(il);
+                const int64_t n_head_g      = std::lcm(n_embd_head_v, blck_size) / n_embd_head_v;
+                if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_q_bias)) {
+                    return std::vector<int64_t>(segments.size(), n_head_g * 2*hparams.n_embd_head_k(il));
+                }
+                if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                    return std::vector<int64_t>(segments.size(), n_head_g * n_embd_head_v);
+                }
+            }
             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_head};

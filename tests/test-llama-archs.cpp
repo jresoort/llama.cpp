@@ -435,6 +435,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_AION) {
         n_head_kv = 2; // GQA coverage
     }
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        n_head    = 8;
+        n_head_kv = 2; // GQA coverage, -sm tensor splits Q by heads over mirrored K/V
+    }
     if (arch == LLM_ARCH_BEAM) {
         n_head    = 4;
         n_head_kv = 2;
@@ -1027,7 +1031,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,        n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(arch == LLM_ARCH_ZAYA1 ? 2 : 4)); // ZAYA CCA convs have kernel 2
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
-    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        arch == LLM_ARCH_QWEN4EXP ? uint32_t(2) : n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
     if (arch == LLM_ARCH_NEMOCHONK) {
         std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
