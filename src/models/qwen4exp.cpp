@@ -1633,6 +1633,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // the split router gives each device a slice of the logits, the identity turns them into zero-padded partials for the all-reduce
+    ggml_tensor * logits = nullptr;
+    if (model.layers[il].ffn_gate_inp_gather != nullptr) {
+        logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
+        logits = ggml_mul_mat(ctx0, model.layers[il].ffn_gate_inp_gather, logits);
+        if (logits->type != GGML_TYPE_F32) {
+            ggml_set_type(logits, GGML_TYPE_F32);
+        }
+        cb(logits, "ffn_moe_logits", il);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1644,7 +1655,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            logits, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference

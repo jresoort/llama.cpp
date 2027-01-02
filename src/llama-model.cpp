@@ -522,6 +522,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ffn_down_shexp_weight ("blk\\.\\d*\\.ffn_down_shexp.weight");
     static const std::regex pattern_hc_down_weight         ("blk\\.\\d*\\.hc_(attn|ffn)_down.weight");
     static const std::regex pattern_hc_up_weight           ("blk\\.\\d*\\.hc_(attn|ffn)_up.weight");
+    static const std::regex pattern_ffn_gate_inp_weight    ("blk\\.\\d*\\.ffn_gate_inp\\.weight");
+    static const std::regex pattern_ffn_gate_inp_gather    ("blk\\.\\d*\\.ffn_gate_inp_gather");
 
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
@@ -666,6 +668,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const std::string suffix = tensor_name.find("hc_attn_up") != std::string::npos
                     ? "hc_attn_down.weight" : "hc_ffn_down.weight";
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, suffix);
+        }
+        // F32 router split over the experts, see load_tensors_router_gather
+        if (is_qwen4exp && std::regex_match(tensor_name, pattern_ffn_gate_inp_weight) && tensor->type == GGML_TYPE_F32) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+        }
+        if (is_qwen4exp && std::regex_match(tensor_name, pattern_ffn_gate_inp_gather)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
         }
 
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
@@ -2248,6 +2257,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
 
+    load_tensors_router_gather(ml.no_alloc);
+
     // print memory requirements per buffer type
     for (auto & [_, bufs] : pimpl->ctxs_bufs) {
         for (auto & buf: bufs) {
@@ -2461,6 +2472,63 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         hdmd.weight_blocks.emplace("token_embd.weight", it->second);
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
+    }
+}
+
+// the identity is split like the router output, so each device multiplies its logit slice into zero-padded rows
+void llama_model_base::load_tensors_router_gather(bool no_alloc) {
+    if (arch != LLM_ARCH_QWEN4EXP || split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return;
+    }
+
+    for (size_t il = 0; il < layers.size(); ++il) {
+        auto & layer = layers[il];
+        const ggml_tensor * router = layer.ffn_gate_inp;
+        if (router == nullptr || router->buffer == nullptr || router->type != GGML_TYPE_F32) {
+            continue;
+        }
+        const int64_t n_exp = router->ne[1];
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create router gather context");
+        }
+
+        // the split state is looked up by name when the buffer is made, so the name must be set first
+        ggml_tensor * gather = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_exp, n_exp);
+        ggml_format_name(gather, "blk.%zu.ffn_gate_inp_gather", il);
+
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(router->buffer);
+        ggml_backend_buffer_ptr buffer;
+        if (no_alloc) {
+            buffer.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+            gather->buffer = buffer.get();
+        } else {
+            buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        }
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate %s router gather buffer", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        if (!no_alloc) {
+            std::vector<float> data((size_t) n_exp * n_exp, 0.0f);
+            for (int64_t i = 0; i < n_exp; ++i) {
+                data[(size_t) i * n_exp + i] = 1.0f;
+            }
+            ggml_backend_tensor_set(gather, data.data(), 0, data.size() * sizeof(float));
+        }
+
+        layer.ffn_gate_inp_gather = gather;
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
     }
 }
 
