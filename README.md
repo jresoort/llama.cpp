@@ -51,6 +51,7 @@ GGML_CPU_FTZ=1 GGML_CPU_NUMA_DEVICES=1 ./build/bin/llama-bench -hf unsloth/Qwen4
 |---|---|
 | `GGML_CPU_NUMA_DEVICES=1` | Expose one CPU device per NUMA node, needed for `-sm tensor` on CPU. `-t` is divided over the nodes. |
 | `GGML_CPU_FTZ=1` | Turn on flush-to-zero and denormals-are-zero in the compute threads. Off by default. |
+| `GGML_CPU_ALLREDUCE_RS_MIN=N` | All-reduces with at least N floats (default 262144) on more than 2 NUMA devices use reduce-scatter + all-gather. Set a very large N to turn it off. |
 | `GGML_BARRIER_PROF=1` | Diagnostic only: print barrier wait per op, time per rank between all-reduces, and an all-reduce skew report per node. |
 | `GGML_CPU_Q8_0_PREFETCH=N` | Compile-time prefetch distance in Q8_0 blocks for the SSSE3 Q8_0 dot product. Default 16, 0 turns it off. 32 was best on the X7560. |
 | `-lm dio` | Read weights with direct I/O. This keeps the file cache from filling one node and swapping out the weights of another. |
@@ -75,13 +76,15 @@ All numbers are `llama-bench` on the 4-socket X7560 with Qwen4-35B-A3B Q8_0, `-t
 | SSSE3 2x2 Q8_0 kernel for expert `MUL_MAT_ID` | `a2243e1ca` | 35.90 -> 38.40 | 12.71 -> 12.70 | +7.0% pp, no change in tg. |
 | SSE2 sigmoid in gated HC_PRE | `33cc53f6d` | 38.40 -> 39.78 | 12.70 -> 12.88 | +3.6% pp, +1.4% tg. |
 | Split gated delta net state rows across threads | `4948e3ac8` | 39.78 -> 40.51 | 12.88 -> 13.00 | +1.8% pp, +0.9% tg. Helps when a node has more threads than heads (8 heads, 16 threads per node here). |
+| Even tensor split for the Qwen4 HC low-rank weights | `a10822187` | 45.62 -> 46.62 | 13.59 -> 14.26 | +2.2% pp, +4.9% tg. The 256 HC low-rank rows were split with 128-row granularity, so 2 of 4 nodes got no rows. |
+| SSE2 2x2 BF16 kernel for `MUL_MAT` | `10d59788e` | 46.62 -> 47.58 | 14.26 -> 14.27 | +2.1% pp. `MUL_MAT:bf16` went from 394 to 182 ms per pp512 graph. |
 
-Last full measurement: **45.62 pp512 / 13.59 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. It includes the HC index-division change and the upstream merge `68cef8f37`, which together moved it from 40.51 / 13.00 (+12.6% pp, +4.5% tg). Their separate effects were not measured.
+Last full measurement: **47.58 pp512 / 14.27 tg128**, against 35.68 / 12.02 before the prefetch and 2x2 changes. The HC index-division change and the upstream merge `68cef8f37` together moved the result from 40.51 / 13.00 to 45.62 / 13.59 (+12.6% pp, +4.5% tg). Their separate effects were not measured.
 
 Notes:
 
 - The SSE kernels are only used on x86 builds without AVX. AVX/AVX2 builds keep their existing code paths.
-- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) on the current build gave 65.91 / 3.36 at 32 threads and 69.70 / 2.95 at 64 threads. At 64 threads, tensor split is about 4.6x faster for decode, but the single device is about 53% faster for prompt processing.
+- For comparison, one CPU device with `numactl --interleave=all --numa numactl` (no tensor split) on the current build gave 65.91 / 3.36 at 32 threads and 69.70 / 2.95 at 64 threads. At 64 threads, tensor split is about 4.6x faster for decode, but the single device is about 46% faster for prompt processing (69.70 against 47.58).
 - To check correctness: `test-backend-ops -o MUL_MAT_ID`, `-o GATED_DELTA_NET`, `-o DSV4_HC_PRE` and `-o DSV4_HC_POST`, and `test-llama-archs -a qwen4exp`.
 
 ## Description

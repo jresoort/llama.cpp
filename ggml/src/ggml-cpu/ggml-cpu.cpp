@@ -1082,13 +1082,18 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
 
 // all-reduce for the meta backend over NUMA devices, run as a graph node by every thread of every device
 // thread i sends its slice to the other devices, waits for their thread i, then sums its slice in place
+// big tensors on more than 2 devices use reduce-scatter + all-gather: each device sums 1/n of the slice and writes the sum to all devices
 struct ggml_backend_cpu_comm_flag {
     alignas(GGML_CACHE_LINE) std::atomic<int> value[2]; // [face], set to the sense when the slice was sent
+    std::atomic<int> value_ag[2];                        // [face], set to the sense when the summed part was sent (all-gather)
     std::atomic<int> nth;
+    float *          data = nullptr;                     // dst of this device, valid while value[face] has the current sense
 
     ggml_backend_cpu_comm_flag() {
-        value[0].store(0, std::memory_order_relaxed);
-        value[1].store(0, std::memory_order_relaxed);
+        for (int f = 0; f < 2; f++) {
+            value   [f].store(0, std::memory_order_relaxed);
+            value_ag[f].store(0, std::memory_order_relaxed);
+        }
         nth.store(0, std::memory_order_relaxed);
     }
 };
@@ -1127,6 +1132,7 @@ struct ggml_backend_cpu_comm_context {
     std::vector<ggml_backend_cpu_comm_state> states; // [rank*GGML_MAX_N_THREADS + ith]
     std::vector<ggml_backend_buffer_t>       inbox;  // [face*n_backends + dst], n_backends - 1 slots each, on the node of dst
     size_t                                   inbox_size = 0; // bytes of one slot
+    size_t                                   rs_min_ne  = 256*1024; // min elements for reduce-scatter + all-gather, GGML_CPU_ALLREDUCE_RS_MIN
 
     bool                                     prof = false;
     std::atomic<uint64_t>                    prof_arr[2][GGML_BACKEND_META_MAX_DEVICES]; // [face][rank]
@@ -1144,6 +1150,10 @@ struct ggml_backend_cpu_comm_context {
         }
         const char * env = getenv("GGML_BARRIER_PROF");
         prof = env != nullptr && atoi(env) != 0;
+        const char * env_rs = getenv("GGML_CPU_ALLREDUCE_RS_MIN");
+        if (env_rs != nullptr) {
+            rs_min_ne = (size_t) strtoull(env_rs, nullptr, 10);
+        }
         for (auto & face : prof_arr) {
             for (auto & a : face) {
                 a.store(0, std::memory_order_relaxed);
@@ -1298,9 +1308,23 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
     // dst is a view of the partial result in src[0], a tensor without compute flag was not computed and counts as zero
     const bool has_compute = (dst->src[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
     float * data = (float *) dst->data;
-    const size_t ne    = ggml_nelements(dst);
-    const size_t start = ne*ith/nth;
-    const size_t stop  = ne*(ith + 1)/nth;
+    const size_t ne = ggml_nelements(dst);
+
+    // all devices take the same path, as ne is the same on all devices
+    const bool rs = n > 2 && ne >= ctx->rs_min_ne;
+
+    // range of thread ith sent to device dev; with rs, block ith*n + dev is summed by device dev, blocks are cache line aligned
+    const size_t nu = (ne + 15)/16;
+    auto range = [&](size_t dev, size_t & s, size_t & e) {
+        if (rs) {
+            const size_t b = ith*n + dev;
+            s = std::min(ne, nu*b      /(n*nth)*16);
+            e = std::min(ne, nu*(b + 1)/(n*nth)*16);
+        } else {
+            s = ne*ith/nth;
+            e = ne*(ith + 1)/nth;
+        }
+    };
 
     ggml_backend_cpu_comm_flag  & flag  = ctx->flags [rank*GGML_MAX_N_THREADS + ith];
     ggml_backend_cpu_comm_state & state = ctx->states[rank*GGML_MAX_N_THREADS + ith];
@@ -1315,16 +1339,23 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
             continue;
         }
         float * slot = ctx->slot(face, peer, rank);
+        size_t s, e;
+        range(peer, s, e);
         if (has_compute) {
-            memcpy(slot + start, data + start, (stop - start)*sizeof(float));
+            memcpy(slot + s, data + s, (e - s)*sizeof(float));
         } else {
-            memset(slot + start, 0, (stop - start)*sizeof(float));
+            memset(slot + s, 0, (e - s)*sizeof(float));
         }
     }
     if (prof) {
         ctx->prof_arr[face][rank].store(t_arr, std::memory_order_relaxed);
     }
+    flag.data = data;
     flag.nth.store(nth, std::memory_order_relaxed);
+    if (!rs) {
+        // keep value_ag in step with value, so a later rs all-reduce on this face does not see an old sense
+        flag.value_ag[face].store(sense, std::memory_order_relaxed);
+    }
     flag.value[face].store(sense, std::memory_order_release);
 
     for (size_t peer = 0; peer < n; peer++) {
@@ -1349,12 +1380,34 @@ static void ggml_backend_cpu_comm_allreduce_op(ggml_tensor * dst, int ith, int n
             srcs[n_srcs++] = data;
         }
     }
+    size_t start, stop;
+    range(rank, start, stop);
     for (size_t i = start; i < stop; i++) {
         float sum = srcs[0][i];
         for (size_t k = 1; k < n_srcs; k++) {
             sum += srcs[k][i];
         }
         data[i] = sum;
+    }
+
+    if (rs) {
+        // peers have sent their slices, so they no longer read their dst in this range
+        for (size_t peer = 0; peer < n; peer++) {
+            if (peer != rank) {
+                float * peer_data = ctx->flags[peer*GGML_MAX_N_THREADS + ith].data;
+                memcpy(peer_data + start, data + start, (stop - start)*sizeof(float));
+            }
+        }
+        flag.value_ag[face].store(sense, std::memory_order_release);
+        for (size_t peer = 0; peer < n; peer++) {
+            if (peer == rank) {
+                continue;
+            }
+            const ggml_backend_cpu_comm_flag & other = ctx->flags[peer*GGML_MAX_N_THREADS + ith];
+            while (other.value_ag[face].load(std::memory_order_acquire) != sense) {
+                ggml_thread_cpu_relax();
+            }
+        }
     }
 
     // peer arrivals are visible: each peer stored its time before the flag that rank 0 acquired above
